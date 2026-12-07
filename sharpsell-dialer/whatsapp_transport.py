@@ -109,7 +109,14 @@ class UIABackend:
                 pid = win.ProcessId
             except Exception:
                 pid = None
-            if "whatsapp" in name or "whatsapp" in cls or (pid is not None and pid in wa_pids):
+            if wa_pids:
+                matched = (pid is not None and pid in wa_pids)
+            else:
+                if any(t in name for t in ("cmd.exe", "powershell", "antigravity", "visual studio code")):
+                    matched = False
+                else:
+                    matched = ("whatsapp" in name or "whatsapp" in cls)
+            if matched:
                 try:
                     rect = win.BoundingRectangle
                     if rect.width() <= 0 or rect.height() <= 0:
