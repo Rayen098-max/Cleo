@@ -58,33 +58,51 @@ import argparse
 import csv
 import json
 import os
+import random
 import re
 import shlex
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 
 APP_NAME = "sharpsell-dialer"
 DEFAULT_STATE = "dialer_state.json"
 DEFAULT_LOG = "calls.log"
+DEFAULT_RUNS_DIR = "runs"
+DEFAULT_SCHEDULE = "schedule.json"
 LOCK_NAME = "dialer.lock"
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # Indian mobile: optional +91 / 91 / 0 prefix, then 10 digits starting 6-9.
 PHONE_RE = re.compile(r"^(?:\+?91|0)?([6-9]\d{9})$")
 
 STATUS_PENDING = "pending"
 STATUS_NO_ANSWER = "no_answer"
+STATUS_NOT_CONNECTED = "not_connected"
 RESULT_ANSWERED = "answered"  # confirmed pickup; not a stored status
 STATUS_HANDED_OFF = "handed_off"  # bridge acknowledged ready - real success
 STATUS_ACKNOWLEDGED = "acknowledged"  # recipient acknowledged ("yes"/"haan")
+STATUS_REMINDED_PARTIAL = "reminded_partial"  # heard <60% of greeting, no yes
+STATUS_REMINDED_FULL = "reminded_full"  # heard >=60% of greeting, no yes
+STATUS_ISSUE_REPORTED = "issue_reported"  # reported issue/non-ack with transcript
 STATUS_INTERRUPTED = "interrupted"  # recipient hung up or call dropped before ack
 STATUS_HANDOFF_UNCONFIRMED = "handoff_unconfirmed"  # bridge started, no ack
 STATUS_HANDOFF_FAILED = "handoff_failed"  # bridge failed to start / no ack
 STATUS_FAILED = "failed"
+STATUS_TECHNICAL_FAILURE = "technical_failure"
 STATUS_COMPLETED = "completed"
+
+REACHED_STATUSES = (
+    STATUS_HANDED_OFF,
+    STATUS_ACKNOWLEDGED,
+    STATUS_HANDOFF_UNCONFIRMED,
+    STATUS_REMINDED_PARTIAL,
+    STATUS_REMINDED_FULL,
+    STATUS_ISSUE_REPORTED,
+)
 
 # Call states reported by transports.
 CALL_IDLE = "idle"
@@ -230,6 +248,103 @@ def load_allowlist(path: str | Path) -> set[str]:
 # Persistent state (so reruns never re-dial someone already handled)
 # --------------------------------------------------------------------------
 
+DEFAULT_SCHEDULE_CONFIG = {
+    "timezone": "Asia/Kolkata",
+    "windows": {
+        "morning": ["09:00", "12:00"],
+        "evening": ["17:00", "18:30"],
+    },
+    "skip_weekdays": ["Sunday"],
+    "holidays": [],
+}
+
+
+def load_schedule(path: str | Path | None = None) -> dict:
+    """Load schedule.json or return default IST morning/evening windows."""
+    cfg = {
+        "timezone": DEFAULT_SCHEDULE_CONFIG["timezone"],
+        "windows": {k: list(v) for k, v in DEFAULT_SCHEDULE_CONFIG["windows"].items()},
+        "skip_weekdays": list(DEFAULT_SCHEDULE_CONFIG["skip_weekdays"]),
+        "holidays": list(DEFAULT_SCHEDULE_CONFIG["holidays"]),
+    }
+    p = Path(path) if path else (Path(__file__).resolve().parent / DEFAULT_SCHEDULE)
+    if p.exists():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                if isinstance(loaded.get("windows"), dict):
+                    cfg["windows"].update(loaded["windows"])
+                if isinstance(loaded.get("skip_weekdays"), list):
+                    cfg["skip_weekdays"] = loaded["skip_weekdays"]
+                if isinstance(loaded.get("holidays"), list):
+                    cfg["holidays"] = loaded["holidays"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return cfg
+
+
+def now_ist(now_fn=None) -> datetime:
+    """Return current time in IST (Asia/Kolkata)."""
+    dt = now_fn() if now_fn is not None else datetime.now(IST)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+
+
+def _parse_hhmm(s: str) -> dt_time:
+    hh, mm = str(s).strip().split(":", 1)
+    return dt_time(int(hh), int(mm))
+
+
+def is_blocked_day(dt: datetime, schedule: dict) -> tuple[bool, str]:
+    """Return (True, reason) on Sundays or configured holidays."""
+    skip_days = {str(d).strip().lower() for d in schedule.get("skip_weekdays", ["Sunday"])}
+    day_name = dt.strftime("%A").lower()
+    if day_name in skip_days:
+        return True, f"skipping {dt.strftime('%A')}"
+    holidays = {str(h).strip() for h in schedule.get("holidays", [])}
+    date_str = dt.date().isoformat()
+    if date_str in holidays:
+        return True, f"holiday ({date_str})"
+    return False, ""
+
+
+def resolve_active_window(dt: datetime, schedule: dict,
+                          mode: str = "auto",
+                          force: bool = False) -> tuple[str | None, str]:
+    """Return (active_window_name, reason) for the given IST datetime."""
+    blocked, reason = is_blocked_day(dt, schedule)
+    if blocked and not force:
+        return None, reason
+
+    windows = schedule.get("windows", DEFAULT_SCHEDULE_CONFIG["windows"])
+    t = dt.timetz().replace(tzinfo=None)
+
+    def _in_win(wname: str) -> bool:
+        bounds = windows.get(wname)
+        if not bounds or len(bounds) < 2:
+            return False
+        start_t = _parse_hhmm(bounds[0])
+        end_t = _parse_hhmm(bounds[1])
+        return start_t <= t < end_t
+
+    if mode == "morning":
+        if _in_win("morning") or force:
+            return "morning", ""
+        return None, f"outside morning window ({windows.get('morning')})"
+    if mode == "evening":
+        if _in_win("evening") or force:
+            return "evening", ""
+        return None, f"outside evening window ({windows.get('evening')})"
+    # auto
+    for wname in ("morning", "evening"):
+        if _in_win(wname):
+            return wname, ""
+    if force:
+        return ("morning" if dt.hour < 14 else "evening"), "forced"
+    return None, "outside calling windows (09:00-12:00 / 17:00-18:30 IST)"
+
+
 class StateStore:
     """JSON file keyed by phone. Tracks status, attempts, last run."""
 
@@ -258,6 +373,7 @@ class StateStore:
         rec.setdefault("name", person.name)
         rec.setdefault("status", STATUS_PENDING)
         rec.setdefault("attempts", [])
+        rec.setdefault("attempts_by_date", {})
         return rec
 
     def status(self, person: Person) -> str:
@@ -266,23 +382,49 @@ class StateStore:
     def attempts_today(self, person: Person) -> int:
         rec = self.data["people"].get(person.phone, {})
         today = self._today()
+        by_date = rec.get("attempts_by_date", {})
+        if today in by_date:
+            return len(by_date[today])
         return sum(1 for a in rec.get("attempts", []) if a.startswith(today))
 
-    def eligible(self, person: Person, max_attempts: int) -> bool:
+    def attempted_in_window(self, person: Person, window: str) -> bool:
+        rec = self.data["people"].get(person.phone, {})
+        today = self._today()
+        entries = rec.get("attempts_by_date", {}).get(today, [])
+        return any(e.get("window") == window for e in entries)
+
+    def eligible(self, person: Person, max_attempts: int,
+                 window: str | None = None) -> bool:
         status = self.status(person)
         if status == STATUS_COMPLETED:
             return False  # training done; permanent until reset
         if self.attempts_today(person) >= max_attempts:
             return False  # daily cap
-        if status in (STATUS_HANDED_OFF, STATUS_ACKNOWLEDGED, STATUS_HANDOFF_UNCONFIRMED) \
-                and self.attempts_today(person) >= 1:
+        if status in REACHED_STATUSES and self.attempts_today(person) >= 1:
             return False  # reached today; a new day re-enables (not completion)
+        if window and self.attempted_in_window(person, window):
+            return False  # max 1 call per person per window
         return True
 
-    def record_attempt(self, person: Person, result: str) -> None:
+    def record_attempt(self, person: Person, result: str,
+                       window: str | None = None) -> None:
         rec = self.entry(person)
-        rec["attempts"].append(self._now().isoformat(timespec="seconds"))
+        if result != STATUS_TECHNICAL_FAILURE:
+            now_dt = self._now()
+            ts = now_dt.isoformat(timespec="seconds")
+            today = now_dt.date().isoformat()
+            rec["attempts"].append(ts)
+            rec.setdefault("attempts_by_date", {}).setdefault(today, []).append({
+                "ts": ts,
+                "window": window or "",
+                "status": result,
+            })
         rec["status"] = result
+        self.save()
+
+    def reset_all(self) -> None:
+        self.data["people"] = {}
+        self.data["last_run"] = None
         self.save()
 
     def mark_completed(self, phone: str) -> bool:
@@ -752,11 +894,95 @@ class DryRunTransport(Transport):
 # Handoff hooks
 # --------------------------------------------------------------------------
 
+def make_call_id(phone: str, now: datetime | None = None) -> str:
+    """Build a unique per-call ID: <timestamp>_<last4>."""
+    dt = now or datetime.now()
+    last4 = phone_digits(phone)[-4:] or "0000"
+    return f"{dt.strftime('%Y%m%d_%H%M%S_%f')}_{last4}"
+
+
+def make_call_dir(runs_dir: str | Path, call_id: str, now: datetime | None = None) -> Path:
+    """Create and return the per-call artifact folder runs/<date>/<call_id>/."""
+    dt = now or datetime.now()
+    call_dir = Path(runs_dir) / dt.strftime("%Y-%m-%d") / call_id
+    call_dir.mkdir(parents=True, exist_ok=True)
+    return call_dir
+
+
+def cleanup_old_runs(runs_dir: str | Path, max_age_days: int = 14,
+                     now: datetime | None = None) -> int:
+    """Delete per-call date folders in runs_dir older than max_age_days."""
+    import shutil
+    root = Path(runs_dir)
+    if not root.exists():
+        return 0
+    cutoff = (now or datetime.now()).date() - timedelta(days=max_age_days)
+    removed = 0
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            folder_date = datetime.strptime(child.name, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if folder_date < cutoff:
+            try:
+                shutil.rmtree(child)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def read_call_result(result_file: str | Path, expected_call_id: str) -> dict | None:
+    """Read and validate per-call result.json; reject mismatched call_id."""
+    p = Path(result_file)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("call_id") != expected_call_id:
+        return None
+    return data
+
+
+def _terminate_process(proc, grace_seconds: float = 5.0) -> None:
+    """Ensure a Popen-like bridge process is terminated and reaped."""
+    if proc is None or isinstance(proc, bool) or not hasattr(proc, "poll"):
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+    except Exception:
+        pass
+
+
 def run_hook(command: str | None, person: Person, event: str, log,
-             popen=None, signal_file: str | None = None) -> bool:
+             popen=None, signal_file: str | None = None,
+             extra_env: dict[str, str] | None = None):
     """Start the external handoff command (e.g. the AI voice bridge).
-    Returns True only if the process was launched. Launch alone is NOT proof
-    the bridge can hear/speak - see --bridge-ack-file for explicit ack.
+    Returns the Popen process handle on success, or None on failure.
 
     Runs WITHOUT a shell: the command is split into an argv list, so nothing
     in the CSV data can be interpreted by a shell. Person details reach the
@@ -765,7 +991,7 @@ def run_hook(command: str | None, person: Person, event: str, log,
     wrap .bat files as: cmd /c mybridge.bat
     """
     if not command:
-        return False
+        return None
     popen = popen or subprocess.Popen
     env = dict(os.environ)
     env.update({
@@ -777,21 +1003,23 @@ def run_hook(command: str | None, person: Person, event: str, log,
     })
     if signal_file:
         env["DIALER_SIGNAL_FILE"] = signal_file
+    if extra_env:
+        env.update(extra_env)
     try:
         argv = shlex.split(command, posix=(os.name != "nt"))
     except ValueError as exc:
         log(f"WARNING: handoff command not parseable for {mask_phone(person.phone)}: {exc}")
-        return False
+        return None
     if not argv:
-        return False
+        return None
     try:
-        popen(argv, env=env)
+        proc = popen(argv, env=env)
         log(f"handoff hook started for {mask_phone(person.phone)} ({event})")
-        return True
+        return proc
     except OSError as exc:
         log(f"WARNING: handoff hook failed to start for "
             f"{mask_phone(person.phone)}: {exc}")
-        return False
+        return None
 
 
 def read_bridge_ack(path: str, timeout: int, sleep=time.sleep, on_poll=None) -> str:
@@ -837,12 +1065,18 @@ class Options:
     between_calls: int = 30
     max_attempts: int = 2
     cooldown_minutes: int = 60
-    max_call_seconds: int = 600   # 0 = never force-hangup after pickup
+    max_call_seconds: int = 300   # 0 = never force-hangup after pickup
     on_pickup: str | None = None
     on_end: str | None = None
-    bridge_ack_file: str | None = None  # bridge writes 'ready' here
+    bridge_ack_file: str | None = None  # legacy optional ack file
     bridge_ack_timeout: int = 10
-    bridge_signal_file: str | None = None  # pre-warm bridge while ringing
+    bridge_signal_file: str | None = None  # legacy optional signal file
+    runs_dir: str = DEFAULT_RUNS_DIR
+    settle_seconds: float = 2.0
+    window_mode: str = "off"  # off | morning | evening | auto
+    force_window: bool = False
+    schedule_path: str | None = None
+    between_calls_jitter: tuple[float, float] = (20.0, 40.0)
     excel_path: str | None = None  # optional Excel sheet to update live
     live: bool = False
 
@@ -877,13 +1111,14 @@ class CallLogger:
 
 
 def wait_for_answer(transport: Transport, person: Person, opts: Options,
-                    log, sleep=time.sleep) -> str:
+                    log, sleep=time.sleep,
+                    monotonic=time.monotonic) -> str:
     """Poll until a CONFIRMED pickup, no-answer, or abort. Fail closed."""
-    deadline = time.monotonic() + opts.answer_timeout
-    start_time = time.monotonic()
+    deadline = monotonic() + opts.answer_timeout
+    start_time = monotonic()
     saw_dialing = False
     unknown_streak = 0
-    while time.monotonic() < deadline:
+    while monotonic() < deadline:
         snap = transport.snapshot()
         if snap.state == CALL_ACTIVE:
             if transport.confirm_pickup(person.phone):
@@ -913,7 +1148,7 @@ def wait_for_answer(transport: Transport, person: Person, opts: Options,
         elif snap.state == CALL_IDLE:
             # Android/WhatsApp can take a few seconds after dial() to show the call window.
             grace = 12.0 if transport.name == "whatsapp" else 5.0
-            if saw_dialing or (time.monotonic() - start_time >= grace):
+            if saw_dialing or (monotonic() - start_time >= grace):
                 log("call-ended", person, "call ended before answer")
                 return STATUS_NO_ANSWER
         sleep(opts.poll_interval)
@@ -926,12 +1161,63 @@ def wait_for_answer(transport: Transport, person: Person, opts: Options,
         "not hanging up; check the phone")
 
 
+def _wait_ambiguous_for_idle(transport: Transport, person: Person,
+                             poll_interval: float, log,
+                             sleep=time.sleep,
+                             monotonic=time.monotonic,
+                             timeout: float = 60.0) -> None:
+    """When state becomes unknown/ambiguous after pickup, wait up to 60s for
+    idle without hanging up; abort campaign if it never settles."""
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        try:
+            if transport.snapshot().state == CALL_IDLE:
+                log("call-ended", person, "line returned to idle after ambiguity")
+                return
+        except Exception:
+            pass
+        sleep(max(poll_interval, 0.5))
+    raise CampaignAbort(
+        "call state remained unknown or ambiguous after pickup for 60s - "
+        "aborting campaign; check the phone")
+
+
+def wait_for_idle_streak(transport: Transport, required_streak: int = 3,
+                         timeout: float = 60.0, poll_interval: float = 0.3,
+                         sleep=time.sleep,
+                         monotonic=time.monotonic) -> None:
+    """Single-flight guard: require `required_streak` consecutive CALL_IDLE
+    polls before allowing the next dial."""
+    deadline = monotonic() + timeout
+    streak = 0
+    last_state = CALL_UNKNOWN
+    last_note = ""
+    while True:
+        try:
+            snap = transport.snapshot()
+            last_state, last_note = snap.state, snap.note
+        except Exception as exc:
+            last_state, last_note = CALL_UNKNOWN, str(exc)
+        if last_state == CALL_IDLE:
+            streak += 1
+            if streak >= required_streak:
+                return
+        else:
+            streak = 0
+        if monotonic() >= deadline:
+            raise CampaignAbort(
+                f"line did not settle to idle for {required_streak} consecutive "
+                f"polls within {int(timeout)}s (last={last_state} {last_note})")
+        sleep(max(poll_interval, 0.1))
+
+
 def monitor_call(transport: Transport, person: Person, opts: Options,
-                 log, sleep=time.sleep) -> None:
+                 log, sleep=time.sleep,
+                 monotonic=time.monotonic) -> None:
     """After a confirmed handoff, wait until the call ends. Hangs up at the
-    cap ONLY while the call remains confirmed ours; on any ambiguity it just
-    stops monitoring (the next dial's idle check still protects us)."""
-    deadline = (time.monotonic() + opts.max_call_seconds
+    cap ONLY while the call remains confirmed ours; on any ambiguity it waits
+    up to 60s for idle without hanging up, then aborts the campaign."""
+    deadline = (monotonic() + opts.max_call_seconds
                 if opts.max_call_seconds > 0 else None)
     while True:
         sleep(max(opts.poll_interval, 2.0))
@@ -942,9 +1228,13 @@ def monitor_call(transport: Transport, person: Person, opts: Options,
         if snap.state != CALL_ACTIVE or not transport.confirm_pickup(person.phone):
             log("warning", person,
                 f"call state became ambiguous ({snap.state} {snap.note}) - "
-                "stopped monitoring; phone left as-is")
+                "waiting up to 60s for idle without hanging up")
+            _wait_ambiguous_for_idle(
+                transport, person, opts.poll_interval, log,
+                sleep=sleep, monotonic=monotonic, timeout=60.0,
+            )
             return
-        if deadline and time.monotonic() >= deadline:
+        if deadline and monotonic() >= deadline:
             if transport.end_own_call(person.phone):
                 log("timeout", person,
                     f"max call length {opts.max_call_seconds}s reached; hung up")
@@ -964,9 +1254,15 @@ def ensure_line_idle(transport: Transport) -> None:
 
 
 def _excel_response_for_outcome(outcome: str, transport: Transport) -> str:
-    if outcome in (STATUS_ACKNOWLEDGED, STATUS_HANDED_OFF):
+    if outcome in (
+        STATUS_ACKNOWLEDGED,
+        STATUS_HANDED_OFF,
+        STATUS_REMINDED_FULL,
+        STATUS_REMINDED_PARTIAL,
+        STATUS_ISSUE_REPORTED,
+    ):
         return "yes"
-    if outcome in (STATUS_NO_ANSWER, STATUS_FAILED, STATUS_HANDOFF_FAILED):
+    if outcome in (STATUS_NO_ANSWER, STATUS_NOT_CONNECTED, STATUS_FAILED, STATUS_HANDOFF_FAILED):
         return "d"
     if outcome == STATUS_INTERRUPTED:
         try:
@@ -978,16 +1274,43 @@ def _excel_response_for_outcome(outcome: str, transport: Transport) -> str:
     return "nothing"
 
 
+def _excel_outcome_name(outcome: str) -> str:
+    if outcome in (STATUS_NO_ANSWER, STATUS_NOT_CONNECTED):
+        return STATUS_NOT_CONNECTED
+    return outcome
+
+
 def _maybe_update_excel(opts: Options, transport: Transport, person: Person,
                         outcome: str, logger: CallLogger,
-                        transcript: str | None = None) -> None:
+                        transcript: str | None = None,
+                        result_data: dict | None = None,
+                        attempts_today: int | None = None,
+                        attempt_window: str | None = None) -> None:
     if not (opts.excel_path and opts.live):
         return
     resp = _excel_response_for_outcome(outcome, transport)
+    call_outcome = _excel_outcome_name(outcome)
+    reminded = "Yes" if outcome in REACHED_STATUSES else "No"
+    rd = result_data or {}
+    win_label = attempt_window or ("Morning" if datetime.now().hour < 14 else "Evening")
     try:
         from excel_tracker import update_excel_result
-        if update_excel_result(opts.excel_path, person.phone, resp, transcript=transcript):
-            logger.log("excel", person, f"updated sheet: response={resp}")
+        if update_excel_result(
+            opts.excel_path,
+            person.phone,
+            resp,
+            transcript=transcript,
+            call_outcome=call_outcome,
+            reminded=reminded,
+            message_heard_pct=rd.get("percent_heard"),
+            seconds_heard=rd.get("greeting_seconds_played"),
+            call_duration=rd.get("call_seconds"),
+            ended_by=rd.get("ended_by"),
+            attempt_window=win_label,
+            attempts_today=attempts_today,
+            failure_reason=rd.get("failure_reason"),
+        ):
+            logger.log("excel", person, f"updated sheet: response={resp} outcome={call_outcome}")
     except PermissionError:
         logger.log("warning", person,
                    f"could not update {opts.excel_path} (close Excel if it is open!)")
@@ -995,10 +1318,91 @@ def _maybe_update_excel(opts: Options, transport: Transport, person: Person,
         logger.log("warning", person, f"excel update failed: {exc}")
 
 
+def _wait_for_bridge_process(proc, call_id: str, result_file: Path,
+                             signal_file: Path, transport: Transport,
+                             person: Person, opts: Options, log,
+                             sleep=time.sleep,
+                             monotonic=time.monotonic) -> tuple[str, dict | None]:
+    """Wait for the bridge Popen process to exit (up to max_call_seconds),
+    signaling CRE hangup if the line returns to idle, and validate result.json."""
+    deadline = (monotonic() + opts.max_call_seconds
+                if opts.max_call_seconds > 0 else None)
+    poll_step = min(max(opts.poll_interval, 0.1), 0.5)
+    timed_out = False
+    while proc.poll() is None:
+        try:
+            if transport.snapshot().state == CALL_IDLE:
+                signal_file.write_text("hangup", encoding="utf-8")
+        except Exception:
+            pass
+        if deadline is not None and monotonic() >= deadline:
+            timed_out = True
+            _terminate_process(proc)
+            if transport.end_own_call(person.phone):
+                log("timeout", person,
+                    f"max call length {opts.max_call_seconds}s reached; hung up")
+            else:
+                log("warning", person,
+                    "max call length reached but call no longer attributable - "
+                    "not hanging up")
+            break
+        sleep(poll_step)
+
+    result_data = read_call_result(result_file, call_id)
+    if result_data is not None:
+        raw_out = str(result_data.get("outcome") or "").strip().lower()
+        if raw_out == "acknowledged":
+            return STATUS_ACKNOWLEDGED, result_data
+        if raw_out == "reminded_partial":
+            return STATUS_REMINDED_PARTIAL, result_data
+        if raw_out == "reminded_full":
+            return STATUS_REMINDED_FULL, result_data
+        if raw_out == "issue_reported":
+            return STATUS_ISSUE_REPORTED, result_data
+        if raw_out in ("handed_off", "ready"):
+            return STATUS_HANDED_OFF, result_data
+        if raw_out == "interrupted":
+            return STATUS_INTERRUPTED, result_data
+        if raw_out == "technical_failure":
+            return STATUS_TECHNICAL_FAILURE, result_data
+        return STATUS_HANDOFF_UNCONFIRMED, result_data
+
+    if opts.bridge_ack_file:
+        ack_result = read_bridge_ack(opts.bridge_ack_file, 0.1, sleep)
+        if ack_result == "acknowledged":
+            return STATUS_ACKNOWLEDGED, None
+        if ack_result == "ready":
+            return STATUS_HANDED_OFF, None
+        if ack_result == "interrupted":
+            return STATUS_INTERRUPTED, None
+        return STATUS_HANDOFF_FAILED, None
+
+    if timed_out:
+        return STATUS_INTERRUPTED, None
+    rc = proc.poll()
+    if rc == 0:
+        return STATUS_HANDOFF_UNCONFIRMED, None
+    return STATUS_INTERRUPTED, None
+
+
 def run_campaign(people: list[Person], transport: Transport, store: StateStore,
-                 opts: Options, logger: CallLogger, sleep=time.sleep) -> int:
+                 opts: Options, logger: CallLogger, sleep=time.sleep,
+                 monotonic=time.monotonic, now=None, rng=None) -> int:
     """Dial each eligible person, hand off on confirmed answer. Fail closed."""
-    remaining = [p for p in people if store.eligible(p, opts.max_attempts)]
+    cleanup_old_runs(opts.runs_dir, max_age_days=14)
+    schedule = load_schedule(opts.schedule_path)
+    rng = rng or random.Random()
+    active_win: str | None = None
+    if opts.window_mode != "off":
+        active_win, win_reason = resolve_active_window(
+            now_ist(now), schedule, mode=opts.window_mode, force=opts.force_window
+        )
+        if active_win is None:
+            logger.log("window", detail=f"not calling ({win_reason}); exiting cleanly")
+            return EXIT_OK
+        logger.log("window", detail=f"active window={active_win}" + (f" ({win_reason})" if win_reason else ""))
+
+    remaining = [p for p in people if store.eligible(p, opts.max_attempts, window=active_win)]
     skipped = len(people) - len(remaining)
     if skipped:
         logger.log("skip", detail=f"{skipped} already completed, reached today, "
@@ -1016,147 +1420,253 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
         round_no += 1
         next_round: list[Person] = []
         for idx, person in enumerate(remaining):
+            if opts.window_mode != "off":
+                active_win, win_reason = resolve_active_window(
+                    now_ist(now), schedule, mode=opts.window_mode, force=opts.force_window
+                )
+                if active_win is None:
+                    logger.log("window", detail=f"window ended ({win_reason}); exiting cleanly")
+                    return EXIT_OK
             if store.status(person) == STATUS_COMPLETED:
                 continue  # completed while we were working
+            if not store.eligible(person, opts.max_attempts, window=active_win):
+                continue
             logger.log("dial", person,
                        f"attempt {store.attempts_today(person) + 1} "
                        f"of {opts.max_attempts}; modules: {person.modules_text}")
-            prewarmed_launched: bool | None = None
-            transcript_file = (
-                str(Path(opts.bridge_ack_file).with_name("last_transcript.txt"))
-                if opts.bridge_ack_file else None
+
+            call_id = make_call_id(person.phone)
+            call_dir = make_call_dir(opts.runs_dir, call_id)
+            signal_file = call_dir / "signal.txt"
+            result_file = call_dir / "result.json"
+            transcript_file = call_dir / "last_transcript.txt"
+            if opts.bridge_signal_file:
+                signal_file = Path(opts.bridge_signal_file)
+
+            proc = None
+            dialed_this_person = False
+            aborted = False
+            should_prewarm = bool(
+                opts.on_pickup and (
+                    opts.bridge_signal_file
+                    or "interactive_bridge" in opts.on_pickup
+                )
             )
-            try:
-                ensure_line_idle(transport)
-                if opts.bridge_signal_file and opts.on_pickup:
-                    try:
-                        Path(opts.bridge_signal_file).unlink(missing_ok=True)
-                        if opts.bridge_ack_file:
-                            Path(opts.bridge_ack_file).unlink(missing_ok=True)
-                        if transcript_file:
-                            Path(transcript_file).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    prewarmed_launched = run_hook(
+            call_env = {
+                "DIALER_CALL_ID": call_id,
+                "DIALER_CALL_DIR": str(call_dir),
+                "DIALER_RESULT_FILE": str(result_file),
+                "DIALER_TRANSCRIPT_FILE": str(transcript_file),
+            }
+
+            def _launch_pickup_hook(sig: str | None = None):
+                try:
+                    if sig is not None:
+                        return run_hook(
+                            opts.on_pickup, person, "pickup", logger.log,
+                            signal_file=sig, extra_env=call_env,
+                        )
+                    return run_hook(
                         opts.on_pickup, person, "pickup", logger.log,
-                        signal_file=opts.bridge_signal_file,
+                        extra_env=call_env,
                     )
-                transport.dial(person.phone)
-                result = wait_for_answer(transport, person, opts, logger.log, sleep)
-            except CampaignAbort as exc:
-                if opts.bridge_signal_file:
-                    try:
-                        Path(opts.bridge_signal_file).write_text("abort", encoding="utf-8")
-                    except OSError:
-                        pass
-                store.record_attempt(person, STATUS_FAILED)
-                logger.log("abort", person, str(exc))
-                return EXIT_ABORTED
-            except Exception as exc:  # noqa: BLE001 - dial layer failure
-                if opts.bridge_signal_file:
-                    try:
-                        Path(opts.bridge_signal_file).write_text("abort", encoding="utf-8")
-                    except OSError:
-                        pass
-                logger.log("error", person, f"dial failed: {exc}")
-                _maybe_update_excel(opts, transport, person, STATUS_FAILED, logger)
-                store.record_attempt(person, STATUS_FAILED)
-                continue
-            if result == RESULT_ANSWERED:
-                logger.log("answered", person, "pickup confirmed; starting handoff")
-                if prewarmed_launched is not None and opts.bridge_signal_file:
-                    try:
-                        Path(opts.bridge_signal_file).write_text("go", encoding="utf-8")
-                    except OSError:
-                        pass
-                    launched = prewarmed_launched
-                else:
-                    if opts.bridge_ack_file:
-                        try:  # clear any stale ack before this call
-                            Path(opts.bridge_ack_file).unlink(missing_ok=True)
-                            if transcript_file:
-                                Path(transcript_file).unlink(missing_ok=True)
+                except TypeError:
+                    if sig is not None:
+                        return run_hook(
+                            opts.on_pickup, person, "pickup", logger.log,
+                            signal_file=sig,
+                        )
+                    return run_hook(opts.on_pickup, person, "pickup", logger.log)
+
+            try:
+                try:
+                    ensure_line_idle(transport)
+                    if should_prewarm:
+                        try:
+                            signal_file.unlink(missing_ok=True)
+                            if opts.bridge_ack_file:
+                                Path(opts.bridge_ack_file).unlink(missing_ok=True)
+                            transcript_file.unlink(missing_ok=True)
                         except OSError:
                             pass
-                    launched = run_hook(opts.on_pickup, person, "pickup", logger.log)
-                if opts.on_pickup is None:
-                    outcome = STATUS_HANDOFF_UNCONFIRMED
-                    logger.log("warning", person,
-                               "no --on-pickup bridge configured; "
-                               "the answered call has no AI voice")
-                elif not launched:
-                    outcome = STATUS_HANDOFF_FAILED
-                    logger.log("warning", person,
-                               "bridge command failed to start")
-                elif opts.bridge_ack_file:
-                    def _check_cre_hangup() -> None:
-                        if not opts.bridge_signal_file:
-                            return
-                        try:
-                            if transport.snapshot().state == CALL_IDLE:
-                                Path(opts.bridge_signal_file).write_text("hangup", encoding="utf-8")
-                        except Exception:
-                            pass
-
-                    if wait_bridge_ack(opts.bridge_ack_file,
-                                       opts.bridge_ack_timeout, sleep,
-                                       on_poll=_check_cre_hangup):
-                        ack_result = read_bridge_ack(opts.bridge_ack_file, 0.1, sleep)
-                        outcome = STATUS_ACKNOWLEDGED if ack_result == "acknowledged" else STATUS_HANDED_OFF
-                        logger.log("bridge-ready", person,
-                                   f"bridge acknowledged {outcome}")
-                    else:
-                        ack_result = read_bridge_ack(opts.bridge_ack_file, 0.1, sleep)
-                        if ack_result == "interrupted":
-                            outcome = STATUS_INTERRUPTED
-                            logger.log("warning", person,
-                                       "call was interrupted or dropped before acknowledgement")
-                        else:
-                            outcome = STATUS_HANDOFF_FAILED
-                            logger.log("warning", person,
-                                       f"bridge did not acknowledge within "
-                                       f"{opts.bridge_ack_timeout}s")
-                else:
-                    outcome = STATUS_HANDOFF_UNCONFIRMED
-                    logger.log("warning", person,
-                               "bridge started but readiness is UNCONFIRMED "
-                               "(no --bridge-ack-file)")
-                if outcome == STATUS_ACKNOWLEDGED:
-                    if transport.end_own_call(person.phone):
-                        logger.log("hangup", person, "call ended after acknowledgement")
-                transcript_text: str | None = None
-                if (transcript_file and opts.excel_path and opts.live
-                        and outcome in (STATUS_ACKNOWLEDGED, STATUS_INTERRUPTED, STATUS_HANDED_OFF)):
-                    tp = Path(transcript_file)
-                    for _ in range(120):
-                        if tp.exists():
-                            try:
-                                txt = tp.read_text(encoding="utf-8", errors="replace").strip()
-                                if txt:
-                                    transcript_text = txt
-                                    break
-                            except OSError:
-                                pass
-                        sleep(0.1)
-                _maybe_update_excel(opts, transport, person, outcome, logger, transcript=transcript_text)
-                if outcome != STATUS_ACKNOWLEDGED:
-                    monitor_call(transport, person, opts, logger.log, sleep)
-                run_hook(opts.on_end, person, "end", logger.log)
-                store.record_attempt(person, outcome)
-                if outcome == STATUS_INTERRUPTED and store.eligible(person, opts.max_attempts):
-                    next_round.append(person)
-            else:
-                if opts.bridge_signal_file:
+                        proc = _launch_pickup_hook(str(signal_file))
+                    transport.dial(person.phone)
+                    dialed_this_person = True
+                    result = wait_for_answer(
+                        transport, person, opts, logger.log, sleep, monotonic=monotonic
+                    )
+                except CampaignAbort as exc:
+                    aborted = True
                     try:
-                        Path(opts.bridge_signal_file).write_text("abort", encoding="utf-8")
+                        signal_file.write_text("abort", encoding="utf-8")
                     except OSError:
                         pass
-                _maybe_update_excel(opts, transport, person, result, logger)
-                store.record_attempt(person, result)
-                if store.eligible(person, opts.max_attempts):
-                    next_round.append(person)
+                    store.record_attempt(person, STATUS_FAILED)
+                    logger.log("abort", person, str(exc))
+                    return EXIT_ABORTED
+                except Exception as exc:  # noqa: BLE001 - dial layer failure
+                    try:
+                        signal_file.write_text("abort", encoding="utf-8")
+                    except OSError:
+                        pass
+                    logger.log("error", person, f"dial failed: {exc}")
+                    _maybe_update_excel(opts, transport, person, STATUS_FAILED, logger)
+                    store.record_attempt(person, STATUS_FAILED)
+                    continue
+
+                if result == RESULT_ANSWERED:
+                    logger.log("answered", person, "pickup confirmed; starting handoff")
+                    if should_prewarm:
+                        try:
+                            signal_file.write_text("go", encoding="utf-8")
+                        except OSError:
+                            pass
+                    elif opts.on_pickup:
+                        if opts.bridge_ack_file:
+                            try:
+                                Path(opts.bridge_ack_file).unlink(missing_ok=True)
+                                transcript_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        proc = _launch_pickup_hook()
+
+                    result_data: dict | None = None
+                    if opts.on_pickup is None:
+                        outcome = STATUS_HANDOFF_UNCONFIRMED
+                        logger.log("warning", person,
+                                   "no --on-pickup bridge configured; "
+                                   "the answered call has no AI voice")
+                    elif not proc:
+                        outcome = STATUS_HANDOFF_FAILED
+                        logger.log("warning", person,
+                                   "bridge command failed to start")
+                    elif hasattr(proc, "poll"):
+                        outcome, result_data = _wait_for_bridge_process(
+                            proc, call_id, result_file, signal_file,
+                            transport, person, opts, logger.log,
+                            sleep=sleep, monotonic=monotonic,
+                        )
+                        if outcome == STATUS_ACKNOWLEDGED:
+                            logger.log("bridge-ready", person,
+                                       f"bridge acknowledged {outcome}")
+                        elif outcome == STATUS_INTERRUPTED:
+                            logger.log("warning", person,
+                                       "call was interrupted or dropped before acknowledgement")
+                    elif opts.bridge_ack_file:
+                        def _check_cre_hangup() -> None:
+                            try:
+                                if transport.snapshot().state == CALL_IDLE:
+                                    signal_file.write_text("hangup", encoding="utf-8")
+                            except Exception:
+                                pass
+
+                        if wait_bridge_ack(opts.bridge_ack_file,
+                                           opts.bridge_ack_timeout, sleep,
+                                           on_poll=_check_cre_hangup):
+                            ack_result = read_bridge_ack(opts.bridge_ack_file, 0.1, sleep)
+                            outcome = STATUS_ACKNOWLEDGED if ack_result == "acknowledged" else STATUS_HANDED_OFF
+                            logger.log("bridge-ready", person,
+                                       f"bridge acknowledged {outcome}")
+                        else:
+                            ack_result = read_bridge_ack(opts.bridge_ack_file, 0.1, sleep)
+                            if ack_result == "interrupted":
+                                outcome = STATUS_INTERRUPTED
+                                logger.log("warning", person,
+                                           "call was interrupted or dropped before acknowledgement")
+                            else:
+                                outcome = STATUS_HANDOFF_FAILED
+                                logger.log("warning", person,
+                                           f"bridge did not acknowledge within "
+                                           f"{opts.bridge_ack_timeout}s")
+                    else:
+                        outcome = STATUS_HANDOFF_UNCONFIRMED
+                        logger.log("warning", person,
+                                   "bridge started but readiness is UNCONFIRMED "
+                                   "(no --bridge-ack-file)")
+
+                    if outcome == STATUS_ACKNOWLEDGED:
+                        if transport.end_own_call(person.phone):
+                            logger.log("hangup", person, "call ended after acknowledgement")
+
+                    transcript_text: str | None = None
+                    if result_data and result_data.get("transcript"):
+                        transcript_text = str(result_data["transcript"]).strip() or None
+                    elif (opts.excel_path and opts.live
+                            and outcome in (STATUS_ACKNOWLEDGED, STATUS_INTERRUPTED, STATUS_HANDED_OFF)):
+                        for _ in range(30):
+                            if transcript_file.exists():
+                                try:
+                                    txt = transcript_file.read_text(encoding="utf-8", errors="replace").strip()
+                                    if txt:
+                                        transcript_text = txt
+                                        break
+                                except OSError:
+                                    pass
+                            sleep(0.1)
+
+                    win_title = active_win.capitalize() if active_win else None
+                    store.record_attempt(person, outcome, window=active_win)
+                    _maybe_update_excel(
+                        opts, transport, person, outcome, logger,
+                        transcript=transcript_text,
+                        result_data=result_data,
+                        attempts_today=store.attempts_today(person),
+                        attempt_window=win_title,
+                    )
+                    if outcome == STATUS_TECHNICAL_FAILURE:
+                        reason = (result_data or {}).get("failure_reason", "INPUT_DEVICE_FAILED")
+                        aborted = True
+                        logger.log("abort", person, f"technical_failure ({reason}); stopping campaign")
+                        return EXIT_ABORTED
+                    if outcome != STATUS_ACKNOWLEDGED:
+                        try:
+                            monitor_call(transport, person, opts, logger.log, sleep, monotonic=monotonic)
+                        except CampaignAbort as exc:
+                            aborted = True
+                            logger.log("abort", person, str(exc))
+                            return EXIT_ABORTED
+                    end_proc = run_hook(opts.on_end, person, "end", logger.log)
+                    _terminate_process(end_proc)
+                    if (opts.window_mode == "off"
+                            and outcome == STATUS_INTERRUPTED
+                            and store.eligible(person, opts.max_attempts, window=active_win)):
+                        next_round.append(person)
+                else:
+                    try:
+                        signal_file.write_text("abort", encoding="utf-8")
+                    except OSError:
+                        pass
+                    win_title = active_win.capitalize() if active_win else None
+                    store.record_attempt(person, result, window=active_win)
+                    _maybe_update_excel(
+                        opts, transport, person, result, logger,
+                        attempts_today=store.attempts_today(person),
+                        attempt_window=win_title,
+                    )
+                    if opts.window_mode == "off" and store.eligible(person, opts.max_attempts, window=active_win):
+                        next_round.append(person)
+            finally:
+                _terminate_process(proc)
+                if dialed_this_person and not aborted:
+                    try:
+                        wait_for_idle_streak(
+                            transport, required_streak=3, timeout=60.0,
+                            poll_interval=opts.poll_interval,
+                            sleep=sleep, monotonic=monotonic,
+                        )
+                    except CampaignAbort as exc:
+                        logger.log("abort", person, str(exc))
+                        return EXIT_ABORTED
+                    if opts.settle_seconds > 0 and (idx < len(remaining) - 1 or next_round):
+                        sleep(opts.settle_seconds)
+
             if idx < len(remaining) - 1 or next_round:
-                sleep(opts.between_calls)
+                if opts.window_mode != "off" and opts.between_calls > 0:
+                    j_lo, j_hi = opts.between_calls_jitter
+                    wait_s = max(float(opts.between_calls), rng.uniform(j_lo, j_hi))
+                    sleep(wait_s)
+                else:
+                    sleep(opts.between_calls)
         remaining = next_round
         if remaining and round_no < opts.max_attempts:
             logger.log("cooldown", detail=f"waiting {opts.cooldown_minutes} min "
@@ -1213,9 +1723,22 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--between-calls", type=int, default=30)
     run.add_argument("--max-attempts", type=int, default=2)
     run.add_argument("--cooldown-minutes", type=int, default=60)
-    run.add_argument("--max-call-seconds", type=int, default=600,
-                     help="force-hangup limit after confirmed pickup; "
+    run.add_argument("--max-call-seconds", type=int, default=300,
+                     help="hard call-length cap after confirmed pickup; "
                           "0 = unlimited")
+    run.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR,
+                     help="directory for per-call folders runs/<date>/<call_id>/")
+    run.add_argument("--settle-seconds", type=float, default=2.0,
+                     help="settle delay after 3 consecutive idle polls before next dial")
+    run.add_argument("--window", choices=["morning", "evening", "auto"], default=None,
+                     help="calling window mode (IST 09:00-12:00 / 17:00-18:30); "
+                          "defaults to 'auto' for --live runs")
+    run.add_argument("--force-window", action="store_true",
+                     help="allow calling outside configured IST windows / Sundays / holidays")
+    run.add_argument("--schedule", default=None,
+                     help="path to schedule.json (defaults to sharpsell-dialer/schedule.json)")
+    run.add_argument("--reset-state", action="store_true",
+                     help="explicitly clear dialer_state.json before starting")
     run.add_argument("--on-pickup", default=None,
                      help="command (no shell) to start on CONFIRMED pickup - "
                           "your AI bridge. Gets DIALER_* env vars. Wrap .bat "
@@ -1257,11 +1780,136 @@ def build_parser() -> argparse.ArgumentParser:
                              "is kept, so daily caps still apply)")
     rs.add_argument("phone")
     rs.add_argument("--state", default=DEFAULT_STATE)
+
+    sub.add_parser("selftest-audio",
+                   help="play a test phrase through VB-Cable, record it back, "
+                        "and transcribe it to verify audio + STT")
     return p
+
+
+def selftest_audio() -> int:
+    """Play a known test phrase through the virtual cable, record it back,
+    and transcribe it. Prints PASS or the exact failing step."""
+    import threading
+    try:
+        import sounddevice as sd
+    except Exception as exc:
+        print(f"FAIL [import sounddevice]: {exc}")
+        return 1
+
+    try:
+        from interactive_bridge import (
+            SAPISpeaker,
+            NeuralSpeaker,
+            find_virtual_audio_devices,
+            pcm16_stats,
+            resample_pcm16,
+            transcribe_pcm_chunks,
+        )
+    except Exception as exc:
+        print(f"FAIL [import interactive_bridge]: {exc}")
+        return 1
+
+    va_in, va_out = find_virtual_audio_devices()
+    if va_out is None:
+        print("FAIL [virtual_output_device]: CABLE Input not found")
+        return 1
+    if va_in is None:
+        print("FAIL [virtual_input_device]: Voicemeeter Out B1 / CABLE Output not found")
+        return 1
+
+    # Verify the campaign virtual input device can be opened at its native rate
+    try:
+        in_info = sd.query_devices(va_in, "input")
+        in_rate = int(round(float(in_info.get("default_samplerate") or 16000)))
+        with sd.RawInputStream(samplerate=in_rate, blocksize=1024, device=va_in,
+                               dtype="int16", channels=1):
+            pass
+    except Exception as exc:
+        print(f"FAIL [INPUT_DEVICE_FAILED]: cannot open device {va_in}: {exc}")
+        return 1
+
+    # Find CABLE Output specifically for direct loopback from CABLE Input
+    cable_out = None
+    for idx, d in enumerate(sd.query_devices()):
+        name = d["name"].lower()
+        if d["max_input_channels"] > 0 and "cable output" in name:
+            cable_out = idx
+            break
+    if cable_out is None:
+        print("FAIL [cable_loopback_device]: CABLE Output not found")
+        return 1
+
+    phrase = "Yes, I understood the SharpSell training reminder."
+    try:
+        speaker = NeuralSpeaker(voice="en-IN-NeerjaNeural", fallback_voice=None)
+        pcm_tuple = speaker.synthesize(phrase)
+        if pcm_tuple is None:
+            speaker = SAPISpeaker()
+            pcm_tuple = speaker.synthesize(phrase)
+        if pcm_tuple is None:
+            print("FAIL [tts_synthesize]: could not synthesize test phrase")
+            return 1
+    except Exception as exc:
+        print(f"FAIL [tts_synthesize]: {exc}")
+        return 1
+
+    sr_play, ch_play, pcm_bytes = pcm_tuple
+    rec_info = sd.query_devices(cable_out, "input")
+    rec_rate = int(round(float(rec_info.get("default_samplerate") or 16000)))
+    recorded_chunks: list[bytes] = []
+
+    def _rec_cb(indata, frames, time_info, status):
+        raw = bytes(indata)
+        if rec_rate != 16000:
+            raw = resample_pcm16(raw, rec_rate, 16000)
+        recorded_chunks.append(raw)
+
+    play_err: list[Exception] = []
+
+    def _play():
+        try:
+            with sd.RawOutputStream(samplerate=sr_play, channels=ch_play,
+                                    dtype="int16", device=va_out) as out_s:
+                out_s.write(pcm_bytes)
+        except Exception as exc:
+            play_err.append(exc)
+
+    try:
+        with sd.RawInputStream(samplerate=rec_rate, blocksize=1024,
+                               device=cable_out, dtype="int16", channels=1,
+                               callback=_rec_cb):
+            t = threading.Thread(target=_play, daemon=True)
+            t.start()
+            t.join(timeout=15.0)
+            time.sleep(0.3)
+    except Exception as exc:
+        print(f"FAIL [loopback_stream]: {exc}")
+        return 1
+
+    if play_err:
+        print(f"FAIL [playback_stream]: {play_err[0]}")
+        return 1
+
+    peak, rms = pcm16_stats(recorded_chunks)
+    if peak < 100:
+        print(f"FAIL [no_audio_captured]: peak={peak} rms={rms:.1f} on CABLE Output")
+        return 1
+
+    text = transcribe_pcm_chunks(recorded_chunks, sample_rate=16000)
+    if not text or not any(w in text.lower() for w in ("yes", "understood", "reminder", "sharpsell")):
+        print(f"FAIL [transcription]: got {text!r} (peak={peak}, rms={rms:.1f})")
+        return 1
+
+    print(f"PASS: audio loopback & transcription OK (peak={peak}, rms={rms:.1f}, text={text!r})")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.command == "selftest-audio":
+        return selftest_audio()
 
     if args.command == "check":
         if args.transport == "whatsapp":
@@ -1373,7 +2021,10 @@ def main(argv: list[str] | None = None) -> int:
         log_path = _dryrun_path(args.log)
 
     store = StateStore(state_path)
+    if args.reset_state:
+        store.reset_all()
     logger = CallLogger(log_path)
+    window_mode = args.window or ("auto" if args.live else "off")
     opts = Options(
         answer_timeout=args.answer_timeout,
         poll_interval=0.3 if args.transport == "whatsapp" else 1.0,
@@ -1386,6 +2037,11 @@ def main(argv: list[str] | None = None) -> int:
         bridge_ack_file=args.bridge_ack_file,
         bridge_ack_timeout=args.bridge_ack_timeout,
         bridge_signal_file=args.bridge_signal_file,
+        runs_dir=args.runs_dir,
+        settle_seconds=args.settle_seconds,
+        window_mode=window_mode,
+        force_window=args.force_window,
+        schedule_path=args.schedule,
         excel_path=args.excel,
         live=args.live,
     )

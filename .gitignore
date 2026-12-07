@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Environment & secrets
+.env
+*.env
+
 # Operational data, logs, and PII (phone numbers / transcripts / recordings)
 sharpsell-dialer/calls.log
 sharpsell-dialer/calls.dryrun.log
@@ -10,6 +14,7 @@ sharpsell-dialer/dialer_state.json
 sharpsell-dialer/dialer_state.dryrun.json
 sharpsell-dialer/dialer.lock
 sharpsell-dialer/recordings/
+sharpsell-dialer/runs/
 sharpsell-dialer/last_transcript.txt
 sharpsell-dialer/ack.txt
 sharpsell-dialer/signal.txt

@@ -131,8 +131,18 @@ def update_excel_result(
     response: str,
     timestamp: str | None = None,
     transcript: str | None = None,
+    call_outcome: str | None = None,
+    reminded: str | None = None,
+    message_heard_pct: float | None = None,
+    seconds_heard: float | None = None,
+    call_duration: float | None = None,
+    ended_by: str | None = None,
+    attempt_window: str | None = None,
+    attempts_today: int | None = None,
+    failure_reason: str | None = None,
 ) -> bool:
-    """Write Call Timestamp, Call Response, and optional Call Transcript to the Excel row."""
+    """Write Call Timestamp, Call Response, Call Outcome, Reminded, metrics,
+    Call Transcript, and Failure Reason to the matching Excel row."""
     import openpyxl
     from openpyxl.styles import Alignment
     from openpyxl.utils import get_column_letter
@@ -143,24 +153,32 @@ def update_excel_result(
     hmap = _header_map(ws)
 
     col_phone = hmap.get("phone number", hmap.get("phone", 3))
-    col_ts = hmap.get("call timestamp")
-    col_resp = hmap.get("call response")
-    col_transcript = hmap.get("call transcript")
-
     next_col = ws.max_column + 1
-    if col_ts is None:
-        col_ts = next_col
-        ws.cell(row=1, column=col_ts, value="Call Timestamp")
-        next_col += 1
-    if col_resp is None:
-        col_resp = next_col
-        ws.cell(row=1, column=col_resp, value="Call Response")
-        next_col += 1
-    if transcript is not None and col_transcript is None:
-        col_transcript = next_col
-        ws.cell(row=1, column=col_transcript, value="Call Transcript")
-        col_letter = get_column_letter(col_transcript)
-        ws.column_dimensions[col_letter].width = 65
+
+    def _ensure_col(header_name: str, width: int | None = None) -> int:
+        nonlocal next_col
+        idx = hmap.get(header_name.lower())
+        if idx is None:
+            idx = next_col
+            ws.cell(row=1, column=idx, value=header_name)
+            hmap[header_name.lower()] = idx
+            next_col += 1
+            if width is not None:
+                ws.column_dimensions[get_column_letter(idx)].width = width
+        return idx
+
+    col_ts = _ensure_col("Call Timestamp")
+    col_resp = _ensure_col("Call Response")
+    col_transcript = _ensure_col("Call Transcript", width=65)
+    col_outcome = _ensure_col("Call Outcome")
+    col_reminded = _ensure_col("Reminded")
+    col_pct = _ensure_col("Message Heard %")
+    col_sec_heard = _ensure_col("Seconds Heard")
+    col_dur = _ensure_col("Call Duration (s)")
+    col_ended = _ensure_col("Ended By")
+    col_win = _ensure_col("Attempt Window")
+    col_att = _ensure_col("Attempts Today")
+    col_fail = _ensure_col("Failure Reason")
 
     target_digits = _digits(phone)
     ts_str = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -171,9 +189,27 @@ def update_excel_result(
         if _digits(str(cell_val or "")) == target_digits:
             ws.cell(row=r_idx, column=col_ts, value=ts_str)
             ws.cell(row=r_idx, column=col_resp, value=response)
-            if transcript is not None and col_transcript is not None:
+            if call_outcome is not None:
+                ws.cell(row=r_idx, column=col_outcome, value=call_outcome)
+            if reminded is not None:
+                ws.cell(row=r_idx, column=col_reminded, value=reminded)
+            if message_heard_pct is not None:
+                ws.cell(row=r_idx, column=col_pct, value=message_heard_pct)
+            if seconds_heard is not None:
+                ws.cell(row=r_idx, column=col_sec_heard, value=seconds_heard)
+            if call_duration is not None:
+                ws.cell(row=r_idx, column=col_dur, value=call_duration)
+            if ended_by is not None:
+                ws.cell(row=r_idx, column=col_ended, value=ended_by)
+            if attempt_window is not None:
+                ws.cell(row=r_idx, column=col_win, value=attempt_window)
+            if attempts_today is not None:
+                ws.cell(row=r_idx, column=col_att, value=attempts_today)
+            if transcript is not None:
                 cell = ws.cell(row=r_idx, column=col_transcript, value=transcript)
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
+            if failure_reason is not None:
+                ws.cell(row=r_idx, column=col_fail, value=failure_reason)
             updated = True
             break
 

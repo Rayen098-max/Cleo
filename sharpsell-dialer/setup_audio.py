@@ -90,17 +90,37 @@ def ensure_vosk_model(force_download: bool = False) -> Path:
     return MODEL_DIR
 
 
+def ensure_whisper_model(model_size: str = "small") -> bool:
+    """Download/load the local faster-whisper model once and print OK/FAIL."""
+    print(f"\nChecking faster-whisper model ({model_size}, int8, cpu)...")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        print(f"FAIL: faster-whisper not installed ({exc}). Run: pip install -r requirements.txt")
+        return False
+    try:
+        _ = WhisperModel(model_size, device="cpu", compute_type="int8")
+        print(f"OK: faster-whisper '{model_size}' model loaded.")
+        return True
+    except Exception as exc:
+        print(f"FAIL: faster-whisper '{model_size}' failed to load: {exc}")
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sharpsell audio setup and diagnostics")
     parser.add_argument("--list-devices", action="store_true", help="List sound input/output devices")
     parser.add_argument("--list-voices", action="store_true", help="List Windows TTS voices")
     parser.add_argument("--download-model", action="store_true", help="Download Vosk speech recognition model")
+    parser.add_argument("--check-whisper", action="store_true", help="Download and verify faster-whisper model")
     args = parser.parse_args()
 
-    if not (args.list_devices or args.list_voices or args.download_model):
+    if not (args.list_devices or args.list_voices or args.download_model or args.check_whisper):
         list_audio_devices()
         list_tts_voices()
         ensure_vosk_model()
+        if not ensure_whisper_model():
+            sys.exit(1)
     else:
         if args.list_devices:
             list_audio_devices()
@@ -108,6 +128,9 @@ def main() -> None:
             list_tts_voices()
         if args.download_model:
             ensure_vosk_model()
+        if args.check_whisper:
+            if not ensure_whisper_model():
+                sys.exit(1)
 
 
 if __name__ == "__main__":

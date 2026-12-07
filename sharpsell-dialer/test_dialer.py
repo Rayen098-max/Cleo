@@ -651,7 +651,7 @@ def test_monitor_stops_without_hangup_when_attribution_lost(tmp_path):
         [[CALL_ACTIVE, CALL_ACTIVE, CALL_UNKNOWN, CALL_UNKNOWN]], confirm=True)
     rc = run_campaign(people, transport, store, opts, logger, sleep=NO_SLEEP)
     assert transport.hangups == []  # never force-hangup an ambiguous call
-    assert rc == 0  # monitoring stopped quietly; nothing else to dial
+    assert rc == EXIT_ABORTED  # P1: waits 60s for idle, then aborts campaign
 
 
 def test_dry_run_transport_needs_no_phone():

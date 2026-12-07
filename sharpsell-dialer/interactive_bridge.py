@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional
 # Keywords that confirm the recipient heard and acknowledged the message
 AFFIRMATIVE_KEYWORDS = {
     "yes", "yeah", "yep", "yup", "yess", "ya", "es",
-    "haan", "ha", "haa", "han", "ji",
+    "haan", "haa", "han", "ji",
     "ok", "okay", "sure", "right", "correct",
     "theek", "theek hai", "thik", "understood", "done",
 }
@@ -47,14 +47,18 @@ def clean_tokens(text: str) -> set[str]:
     return set(RE_WORD.findall(text.lower()))
 
 
-def has_affirmative(text: str) -> bool:
+def has_affirmative(text: str, word_confidences: Optional[list[float]] = None) -> bool:
     tokens = clean_tokens(text)
     if tokens & NEGATIVE_OR_ISSUE_WORDS:
         return False
+    if word_confidences:
+        high_conf = sum(1 for c in word_confidences if c > 0.6)
+        if high_conf < 1 and len([c for c in word_confidences if c >= 0.5]) < 2:
+            return False
     if tokens & AFFIRMATIVE_KEYWORDS:
         return True
     lower = text.lower()
-    return any(p in lower for p in ("theek hai", "ha haan", "ji haan", "uh huh"))
+    return any(p in lower for p in ("theek hai", "ji haan", "uh huh"))
 
 
 def format_modules(modules_raw: str) -> str:
@@ -83,7 +87,7 @@ def load_script_templates(script_path: Optional[Path] = None) -> dict[str, str]:
         line = raw.strip()
         if line.startswith("#") and current is None:
             continue
-        if line.lower() in ("[greeting]", "[reprompt]", "[issue_ack]", "[goodbye]"):
+        if line.lower() in ("[greeting]", "[greeting_short]", "[reprompt]", "[issue_ack]", "[goodbye]"):
             if current and buf:
                 sections[current] = " ".join(buf).strip()
             current = line[1:-1].lower()
@@ -103,11 +107,23 @@ def _render_template(template: str, name: str, store: str = "", modules: str = "
     )
 
 
-def compose_greeting(name: str, store: str, modules: str, script_path: Optional[Path] = None) -> str:
+def compose_greeting(name: str, store: str, modules: str,
+                     script_path: Optional[Path] = None,
+                     style: str = "full") -> str:
     spoken_name = name.strip() or "there"
     spoken_store = store.strip() or "your store"
     spoken_modules = format_modules(modules)
-    tpl = load_script_templates(script_path).get("greeting")
+    templates = load_script_templates(script_path)
+    if style == "short":
+        tpl_short = templates.get("greeting_short")
+        if tpl_short:
+            return _render_template(tpl_short, spoken_name, spoken_store, spoken_modules)
+        return (
+            f"Hello {spoken_name}, this is Cleo calling regarding {spoken_store}. "
+            f"Your SharpSell training for {spoken_modules} is still pending today. "
+            "Please complete it at the earliest and say Yes to confirm."
+        )
+    tpl = templates.get("greeting")
     if tpl:
         return _render_template(tpl, spoken_name, spoken_store, spoken_modules)
     return (
@@ -145,6 +161,43 @@ def compose_goodbye(name: str, script_path: Optional[Path] = None) -> str:
     return f"Thank you, {spoken_name}. Have a great day. Goodbye!"
 
 
+def play_pcm_chunked(
+    sr: int,
+    ch: int,
+    pcm_bytes: bytes,
+    output_device: Optional[Any] = None,
+    chunk_ms: int = 200,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> tuple[float, float, bool]:
+    """Play int16 PCM in ~200ms chunks, checking should_stop() between chunks.
+
+    Returns (seconds_played, total_seconds, stopped_early).
+    """
+    import sounddevice as sd
+
+    bytes_per_sec = sr * ch * 2
+    if bytes_per_sec <= 0 or not pcm_bytes:
+        return 0.0, 0.0, False
+    total_seconds = len(pcm_bytes) / bytes_per_sec
+    chunk_bytes = max(ch * 2, int(sr * (chunk_ms / 1000.0)) * ch * 2)
+    played_bytes = 0
+    stopped_early = False
+
+    with sd.RawOutputStream(samplerate=sr, channels=ch, dtype="int16", device=output_device) as out_stream:
+        for offset in range(0, len(pcm_bytes), chunk_bytes):
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
+            chunk = pcm_bytes[offset:offset + chunk_bytes]
+            out_stream.write(chunk)
+            played_bytes += len(chunk)
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
+
+    return played_bytes / bytes_per_sec, total_seconds, stopped_early
+
+
 def play_wav_file(wav_path: Path, output_device: Optional[Any] = None) -> None:
     """Play a PCM WAV file to the specified sounddevice output endpoint."""
     import wave
@@ -165,15 +218,144 @@ def play_wav_file(wav_path: Path, output_device: Optional[Any] = None) -> None:
         out_stream.write(frames)
 
 
-def _boost_pcm16_float(chunks: list[bytes], gain: float = 3.0):
+def pcm16_stats(chunks: list[bytes]) -> tuple[int, float]:
+    """Return (peak_int16, rms_int16) for a list of int16 PCM byte chunks."""
+    raw = b"".join(chunks)
+    if not raw:
+        return 0, 0.0
+    import numpy as np
+    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+    if arr.size == 0:
+        return 0, 0.0
+    peak = int(np.max(np.abs(arr)))
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    return peak, rms
+
+
+def normalize_pcm16_float(chunks: list[bytes], target_dbfs: float = -3.0):
+    """Peak-normalize int16 PCM chunks to target_dbfs (-3 dBFS) without clipping."""
     import numpy as np
     raw = b"".join(chunks)
     if not raw:
         return np.zeros(0, dtype=np.float32)
     arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if gain != 1.0:
-        arr = np.clip(arr * gain, -1.0, 1.0)
-    return arr
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak <= 1e-6:
+        return arr
+    target_amp = 10.0 ** (target_dbfs / 20.0)
+    gain = target_amp / peak
+    return np.clip(arr * gain, -1.0, 1.0)
+
+
+def _boost_pcm16_float(chunks: list[bytes], gain: float = 3.0):
+    """Compatibility wrapper: peak-normalize to -3 dBFS without clipping."""
+    return normalize_pcm16_float(chunks, target_dbfs=-3.0)
+
+
+def resample_pcm16(data: bytes, src_rate: int, dst_rate: int = 16000) -> bytes:
+    """Resample mono int16 PCM bytes from src_rate to dst_rate."""
+    if not data or src_rate <= 0 or src_rate == dst_rate:
+        return data
+    import numpy as np
+    arr = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+    if arr.size == 0:
+        return data
+    dst_len = max(1, int(round(arr.size * dst_rate / src_rate)))
+    x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    resampled = np.interp(x_new, x_old, arr)
+    np.clip(resampled, -32768.0, 32767.0, out=resampled)
+    return resampled.astype(np.int16).tobytes()
+
+
+def _open_input_stream(sd, input_device: Optional[Any], target_rate: int,
+                       callback, blocksize_ms: float = 125.0):
+    """Open input_device at its native sample rate and resample to target_rate.
+    Never falls back to a physical microphone when input_device is specified.
+    """
+    native_rate = target_rate
+    if input_device is not None:
+        try:
+            info = sd.query_devices(input_device, "input")
+            sr = int(round(float(info.get("default_samplerate") or target_rate)))
+            if sr > 0:
+                native_rate = sr
+        except Exception:
+            native_rate = target_rate
+
+    blocksize = max(256, int(round(native_rate * blocksize_ms / 1000.0)))
+
+    def _wrapped_cb(indata, frames, time_info, status):
+        raw = bytes(indata)
+        if native_rate != target_rate:
+            raw = resample_pcm16(raw, native_rate, target_rate)
+        callback(raw, frames, time_info, status)
+
+    return sd.RawInputStream(
+        samplerate=native_rate,
+        blocksize=blocksize,
+        device=input_device,
+        dtype="int16",
+        channels=1,
+        callback=_wrapped_cb,
+    )
+
+
+def transcribe_turn_with_reason(
+    chunks: list[bytes],
+    sample_rate: int = 16000,
+    fallback_text: str = "",
+    wav_path: Optional[Path] = None,
+) -> tuple[str, str, str]:
+    """Segment speech, peak-normalize to -3 dBFS, save WAV if requested,
+    and transcribe via stt_providers.transcribe().
+
+    Returns (text, provider, error_code).
+    """
+    import tempfile
+    import numpy as np
+    from stt_providers import extract_speech_pcm, save_pcm16_wav, transcribe as stt_transcribe
+
+    speech_pcm, peak, rms, seg_err = extract_speech_pcm(chunks, sample_rate=sample_rate)
+    if seg_err:
+        # Save raw WAV if any audio exists so user can inspect quiet turns
+        raw = b"".join(chunks)
+        if wav_path is not None and raw:
+            try:
+                save_pcm16_wav(wav_path, raw, sample_rate=sample_rate)
+            except Exception:
+                pass
+        fb = fallback_text.strip()
+        if fb:
+            return fb, "vosk (low confidence)", ""
+        return "", "none", seg_err
+
+    # Peak-normalize speech_pcm to -3 dBFS without clipping
+    arr = np.frombuffer(speech_pcm, dtype=np.int16).astype(np.float32)
+    spk = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if spk > 0:
+        target_amp = 32767.0 * (10.0 ** (-3.0 / 20.0))
+        arr = np.clip(arr * (target_amp / spk), -32768.0, 32767.0)
+    norm_pcm = arr.astype(np.int16).tobytes()
+
+    cleanup = False
+    target_wav = wav_path
+    if target_wav is None:
+        fd, tmp_name = tempfile.mkstemp(suffix=".wav", prefix="cleo_turn_")
+        os.close(fd)
+        target_wav = Path(tmp_name)
+        cleanup = True
+
+    try:
+        save_pcm16_wav(target_wav, norm_pcm, sample_rate=sample_rate)
+        txt, _lang, provider, err = stt_transcribe(target_wav, fallback_text=fallback_text)
+        return txt, provider, err
+    finally:
+        if cleanup and target_wav.exists():
+            try:
+                target_wav.unlink()
+            except OSError:
+                pass
 
 
 def transcribe_pcm_chunks(
@@ -181,29 +363,11 @@ def transcribe_pcm_chunks(
     sample_rate: int = 16000,
     fallback_text: str = "",
 ) -> str:
-    """Transcribe recorded int16 PCM audio chunks using local faster-whisper."""
-    raw = b"".join(chunks)
-    if len(raw) < sample_rate * 2 * 0.25:
-        return fallback_text.strip()
-    try:
-        from faster_whisper import WhisperModel
-
-        audio = _boost_pcm16_float(chunks, gain=3.0)
-        try:
-            model = WhisperModel("base", device="cpu", compute_type="int8", local_files_only=True)
-        except Exception:
-            model = WhisperModel("base", device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(
-            audio,
-            beam_size=1,
-            vad_filter=True,
-            initial_prompt="SharpSell training modules, yes, okay, haan, login issue.",
-        )
-        text = " ".join((seg.text or "").strip() for seg in segments).strip()
-        return text or fallback_text.strip()
-    except Exception as exc:
-        print(f"[warning] Whisper transcription failed ({exc}); using Vosk text", file=sys.stderr)
-        return fallback_text.strip()
+    """Transcribe recorded int16 PCM audio chunks using stt_providers chain."""
+    txt, _provider, _err = transcribe_turn_with_reason(
+        chunks, sample_rate=sample_rate, fallback_text=fallback_text
+    )
+    return txt
 
 
 def format_call_transcript(
@@ -213,19 +377,22 @@ def format_call_transcript(
     store: str = "",
     outcome: str = "",
     timestamp: str = "",
+    provider: str = "",
 ) -> tuple[str, str]:
     """Return (full_file_text, clean_excel_text) for a call transcript."""
     from datetime import datetime
 
     ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     dialogue_lines = [f"{speaker}: {text}" for speaker, text in turns if text.strip()]
-    excel_text = "\n".join(dialogue_lines)
+    body = "\n".join(dialogue_lines)
+    excel_text = f"[STT: {provider}]\n{body}" if provider else body
+    prov_part = f" | STT: {provider}" if provider else ""
     header = (
         f"Call Transcript - {name or 'Team Member'} ({phone or 'unknown'})\n"
-        f"Store: {store or 'N/A'} | Time: {ts} | Outcome: {outcome or 'unknown'}\n"
+        f"Store: {store or 'N/A'} | Time: {ts} | Outcome: {outcome or 'unknown'}{prov_part}\n"
         + "-" * 50
     )
-    file_text = f"{header}\n{excel_text}\n"
+    file_text = f"{header}\n{body}\n"
     return file_text, excel_text
 
 
@@ -328,13 +495,19 @@ class NeuralSpeaker:
         self._fallback.speak(text, output_device=output_device)
 
 
-def _boost_pcm16(data: bytes, gain: float = 3.0) -> bytes:
-    """Amplify quiet int16 microphone audio cleanly without clipping."""
-    if gain <= 1.0 or not data:
+def normalize_pcm16(data: bytes, target_dbfs: float = -3.0,
+                    min_peak: int = 50, max_gain: float = 10.0) -> bytes:
+    """Peak-normalize int16 PCM bytes to target_dbfs (-3 dBFS) without clipping."""
+    if not data:
         return data
     try:
         import numpy as np
         arr = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if peak < min_peak:
+            return data
+        target_amp = 32767.0 * (10.0 ** (target_dbfs / 20.0))
+        gain = min(target_amp / peak, max_gain)
         arr *= gain
         np.clip(arr, -32768.0, 32767.0, out=arr)
         return arr.astype(np.int16).tobytes()
@@ -342,24 +515,46 @@ def _boost_pcm16(data: bytes, gain: float = 3.0) -> bytes:
         return data
 
 
-def play_wav_file(wav_path: Path, output_device: Optional[Any] = None) -> None:
-    """Play a PCM WAV file to the specified sounddevice output endpoint."""
-    import wave
+def _boost_pcm16(data: bytes, gain: float = 3.0) -> bytes:
+    """Compatibility wrapper: peak-normalize to -3 dBFS without clipping."""
+    return normalize_pcm16(data, target_dbfs=-3.0)
+
+
+def play_pcm_chunked(
+    sr: int,
+    ch: int,
+    pcm_bytes: bytes,
+    output_device: Optional[Any] = None,
+    chunk_ms: int = 200,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> tuple[float, float, bool]:
+    """Play int16 PCM in ~200ms chunks, checking should_stop() between chunks.
+
+    Returns (seconds_played, total_seconds, stopped_early).
+    """
     import sounddevice as sd
 
-    with wave.open(str(wav_path), "rb") as wf:
-        sr = wf.getframerate()
-        ch = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        frames = wf.readframes(wf.getnframes())
+    bytes_per_sec = sr * ch * 2
+    if bytes_per_sec <= 0 or not pcm_bytes:
+        return 0.0, 0.0, False
+    total_seconds = len(pcm_bytes) / bytes_per_sec
+    chunk_bytes = max(ch * 2, int(sr * (chunk_ms / 1000.0)) * ch * 2)
+    played_bytes = 0
+    stopped_early = False
 
-    dtype_map = {1: "int8", 2: "int16", 4: "int32"}
-    dtype = dtype_map.get(sampwidth)
-    if not dtype:
-        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+    with sd.RawOutputStream(samplerate=sr, channels=ch, dtype="int16", device=output_device) as out_stream:
+        for offset in range(0, len(pcm_bytes), chunk_bytes):
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
+            chunk = pcm_bytes[offset:offset + chunk_bytes]
+            out_stream.write(chunk)
+            played_bytes += len(chunk)
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
 
-    with sd.RawOutputStream(samplerate=sr, channels=ch, dtype=dtype, device=output_device) as out_stream:
-        out_stream.write(frames)
+    return played_bytes / bytes_per_sec, total_seconds, stopped_early
 
 
 class OfflineRecognizer:
@@ -380,17 +575,29 @@ class OfflineRecognizer:
         self.model = Model(str(model_path))
         self.recognizer = KaldiRecognizer(self.model, sample_rate)
         self.recognizer.SetWords(True)
+        self.last_confidences: list[float] = []
 
     def accept_waveform(self, data: bytes) -> tuple[bool, str]:
         if self.recognizer.AcceptWaveform(data):
             res = json.loads(self.recognizer.Result())
+            self.last_confidences = [
+                float(w.get("conf", 1.0))
+                for w in res.get("result", [])
+                if isinstance(w, dict) and "conf" in w
+            ]
             return True, res.get("text", "")
         else:
             partial = json.loads(self.recognizer.PartialResult())
+            self.last_confidences = []
             return False, partial.get("partial", "")
 
     def final_result(self) -> str:
         res = json.loads(self.recognizer.FinalResult())
+        self.last_confidences = [
+            float(w.get("conf", 1.0))
+            for w in res.get("result", [])
+            if isinstance(w, dict) and "conf" in w
+        ]
         return res.get("text", "")
 
 
@@ -501,6 +708,9 @@ class InteractiveSession:
         recordings_dir: Optional[Path] = None,
         transcript_file: Optional[Path] = None,
         issue_window_seconds: float = 0.0,
+        call_id: str = "",
+        result_file: Optional[Path] = None,
+        script_style: str = "full",
     ):
         self.name = name
         self.store = store
@@ -518,7 +728,11 @@ class InteractiveSession:
         self.recordings_dir = recordings_dir
         self.transcript_file = transcript_file
         self.issue_window_seconds = issue_window_seconds
+        self.call_id = call_id
+        self.result_file = result_file
+        self.script_style = script_style
         self.outcome = "unresolved"
+        self._last_transcript: str = ""
         self._last_turn_chunks: list[bytes] = []
         self._last_turn_vosk: list[str] = []
         self._instant_hello_text: str = ""
@@ -529,18 +743,41 @@ class InteractiveSession:
         cre_turns: list[tuple[int, list[bytes], str]],
         sample_rate: int,
         outcome: str,
+        metrics: Optional[dict[str, Any]] = None,
     ) -> None:
-        if self.recordings_dir is None and self.transcript_file is None:
-            return
         from datetime import datetime
 
         turns = list(dialogue_slots)
-        for slot_idx, chunks, fallback in cre_turns:
-            cre_text = transcribe_pcm_chunks(chunks, sample_rate=sample_rate, fallback_text=fallback)
-            turns[slot_idx] = ("CRE", cre_text or "(no speech detected)")
+        cre_texts: list[str] = []
+        providers_used: list[str] = []
+        turn_errors: list[str] = []
+        call_dir = self.result_file.parent if self.result_file is not None else None
+
+        for turn_idx, (slot_idx, chunks, fallback) in enumerate(cre_turns, start=1):
+            wav_path = None
+            if call_dir is not None:
+                is_issue = (turn_idx == len(cre_turns) and self.issue_window_seconds > 0 and outcome == "acknowledged")
+                fname = "issue.wav" if is_issue else f"turn{turn_idx}_cre.wav"
+                wav_path = call_dir / fname
+            cre_text, provider, err_code = transcribe_turn_with_reason(
+                chunks, sample_rate=sample_rate, fallback_text=fallback, wav_path=wav_path
+            )
+            if provider and provider != "none" and provider not in providers_used:
+                providers_used.append(provider)
+            if cre_text:
+                cre_texts.append(cre_text)
+                if provider == "vosk (low confidence)":
+                    turns[slot_idx] = ("CRE", f"{cre_text} [low confidence]")
+                else:
+                    turns[slot_idx] = ("CRE", cre_text)
+            else:
+                reason = err_code or "HEARD_BUT_UNINTELLIGIBLE"
+                turn_errors.append(reason)
+                turns[slot_idx] = ("CRE", f"[{reason}]")
 
         ts_human = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+        provider_label = ", ".join(providers_used) if providers_used else ""
         file_text, excel_text = format_call_transcript(
             turns,
             name=self.name,
@@ -548,6 +785,7 @@ class InteractiveSession:
             store=self.store,
             outcome=outcome,
             timestamp=ts_human,
+            provider=provider_label,
         )
 
         if self.recordings_dir is not None:
@@ -567,9 +805,44 @@ class InteractiveSession:
                 self.transcript_file.write_text(excel_text, encoding="utf-8")
             except Exception as exc:
                 print(f"[warning] Failed to write bridge transcript file: {exc}", file=sys.stderr)
+        self._last_transcript = excel_text
+        combined_cre = " ".join(t for t in cre_texts if t).strip()
+        if metrics is not None:
+            metrics["cre_text"] = combined_cre or metrics.get("cre_text", "")
+            metrics["cre_spoke"] = bool(metrics.get("cre_spoke") or combined_cre)
+            if provider_label:
+                metrics["stt_provider"] = provider_label
+            if not combined_cre and turn_errors and not metrics.get("failure_reason"):
+                metrics["failure_reason"] = turn_errors[-1]
+        self.write_result_json(outcome, transcript=excel_text, metrics=metrics)
 
-    def write_ack(self, outcome: str) -> None:
+    def write_result_json(self, outcome: str, transcript: str | None = None,
+                          failure_reason: str | None = None,
+                          metrics: Optional[dict[str, Any]] = None) -> None:
+        if self.result_file is None:
+            return
+        try:
+            self.result_file.parent.mkdir(parents=True, exist_ok=True)
+            payload: dict[str, Any] = {
+                "call_id": self.call_id,
+                "phone": self.phone,
+                "outcome": outcome,
+                "transcript": transcript if transcript is not None else self._last_transcript,
+            }
+            if failure_reason:
+                payload["failure_reason"] = failure_reason
+            if metrics:
+                payload.update(metrics)
+            tmp = self.result_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self.result_file)
+        except Exception as exc:
+            print(f"[warning] Failed to write result.json: {exc}", file=sys.stderr)
+
+    def write_ack(self, outcome: str, failure_reason: str | None = None,
+                  metrics: Optional[dict[str, Any]] = None) -> None:
         self.outcome = outcome
+        self.write_result_json(outcome, failure_reason=failure_reason, metrics=metrics)
         if self.ack_file:
             try:
                 self.ack_file.parent.mkdir(parents=True, exist_ok=True)
@@ -586,7 +859,7 @@ class InteractiveSession:
 
         # 1. Pre-synthesize greeting while waiting for pickup signal (if configured)
         pre_pcm = None
-        greeting = compose_greeting(self.name, self.store, self.modules)
+        greeting = compose_greeting(self.name, self.store, self.modules, style=self.script_style)
         if self.wait_signal_file is not None:
             if not (self.audio_file and self.audio_file.exists()) and hasattr(self.speaker, "synthesize"):
                 pre_pcm = self.speaker.synthesize(greeting)
@@ -595,6 +868,10 @@ class InteractiveSession:
             if not self._wait_for_go_or_hello(self.wait_signal_file):
                 print("[Bridge] Call did not connect (abort signal); exiting quietly.")
                 return False
+
+        from datetime import datetime
+        connected_mono = time.monotonic()
+        connected_at = datetime.now().isoformat(timespec="seconds")
 
         # Pre-synthesize reprompt & goodbye in background so response is instant (<0.05s)
         import threading
@@ -610,17 +887,6 @@ class InteractiveSession:
         extra_thread = threading.Thread(target=_pre_extra, daemon=True)
         extra_thread.start()
 
-        # Speak main reminder immediately (while Vosk & extra clips finish in background)
-        if self.audio_file and self.audio_file.exists():
-            print(f"[Audio File] Playing {self.audio_file}")
-            play_wav_file(self.audio_file, output_device=self.output_device)
-        elif pre_pcm is not None and hasattr(self.speaker, "play_pcm"):
-            print(f"[Speaker] {greeting}")
-            self.speaker.play_pcm(pre_pcm[0], pre_pcm[1], pre_pcm[2], output_device=self.output_device)
-        else:
-            print(f"[Speaker] {greeting}")
-            self._speak(greeting)
-
         if self.recognizer is None and self._recognizer_getter is not None:
             self.recognizer = self._recognizer_getter()
 
@@ -629,7 +895,7 @@ class InteractiveSession:
             self.write_ack("acknowledged")
             return True
 
-        # Audio capture queue
+        # Open microphone stream BEFORE greeting playback starts (P2 requirement 3)
         audio_q: queue.Queue[bytes] = queue.Queue()
 
         def _audio_callback(indata, frames, time_info, status):
@@ -638,31 +904,14 @@ class InteractiveSession:
             audio_q.put(bytes(indata))
 
         sample_rate = self.recognizer.sample_rate
-
         try:
-            stream = sd.RawInputStream(
-                samplerate=sample_rate,
-                blocksize=2000,
-                device=self.input_device,
-                dtype="int16",
-                channels=1,
-                callback=_audio_callback,
+            stream = _open_input_stream(
+                sd, self.input_device, sample_rate, _audio_callback, blocksize_ms=125.0
             )
         except Exception as e:
-            print(f"[warning] Failed to open Bluetooth input device ({e}); falling back to default mic", file=sys.stderr)
-            try:
-                stream = sd.RawInputStream(
-                    samplerate=sample_rate,
-                    blocksize=2000,
-                    device=None,
-                    dtype="int16",
-                    channels=1,
-                    callback=_audio_callback,
-                )
-            except Exception as e2:
-                print(f"[error] Failed to open default audio input device: {e2}", file=sys.stderr)
-                self.write_ack("interrupted")
-                return False
+            print(f"[error] INPUT_DEVICE_FAILED: cannot open input device {self.input_device!r} ({e})", file=sys.stderr)
+            self.write_ack("technical_failure", failure_reason="INPUT_DEVICE_FAILED")
+            return False
 
         dialogue_slots: list[tuple[str, str]] = []
         cre_turns: list[tuple[int, list[bytes], str]] = []
@@ -670,29 +919,131 @@ class InteractiveSession:
             dialogue_slots.append(("CRE", self._instant_hello_text))
         dialogue_slots.append(("AI", greeting))
 
+        first_audio_from_cre_at: str | None = None
+        peak_audio_level = 0
+        greeting_started_at = datetime.now().isoformat(timespec="seconds")
+        greeting_seconds_played = 0.0
+        greeting_total_seconds = 0.0
+        hung_up_by_cre = False
+        early_acknowledged = False
+        early_chunks: list[bytes] = []
+        early_vosk: list[str] = []
+
+        def _check_hangup_signal() -> bool:
+            if self.wait_signal_file is None:
+                return False
+            try:
+                if self.wait_signal_file.exists():
+                    sig = self.wait_signal_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    return ("hangup" in sig or "abort" in sig)
+            except OSError:
+                pass
+            return False
+
+        def _poll_during_greeting() -> bool:
+            nonlocal first_audio_from_cre_at, peak_audio_level, hung_up_by_cre, early_acknowledged
+            if _check_hangup_signal():
+                hung_up_by_cre = True
+                return True
+            while not audio_q.empty():
+                chunk = audio_q.get_nowait()
+                early_chunks.append(chunk)
+                cpk, _ = pcm16_stats([chunk])
+                if cpk > peak_audio_level:
+                    peak_audio_level = cpk
+                if cpk >= 150 and first_audio_from_cre_at is None:
+                    first_audio_from_cre_at = datetime.now().isoformat(timespec="seconds")
+                if self.recognizer is not None:
+                    _, txt = self.recognizer.accept_waveform(normalize_pcm16(chunk))
+                    if txt and txt.strip():
+                        cleaned = txt.strip()
+                        early_vosk.append(cleaned)
+                        confs = getattr(self.recognizer, "last_confidences", None)
+                        if has_affirmative(cleaned, word_confidences=confs):
+                            early_acknowledged = True
+                            return True
+            return False
+
         acknowledged = False
+        heard_issue_turn = False
 
         with stream:
-            print("[Bridge] Listening for acknowledgement ('Yes' / 'Haan')...")
-            acknowledged = self._listen_for_affirmative(audio_q, timeout=self.timeout)
-            cre_turns.append((len(dialogue_slots), list(self._last_turn_chunks), " ".join(self._last_turn_vosk)))
-            dialogue_slots.append(("CRE", ""))
-
-            if not acknowledged:
-                print(f"[Speaker] {reprompt_text}")
-                dialogue_slots.append(("AI", reprompt_text))
-                while not audio_q.empty():
-                    audio_q.get_nowait()
-                extra_thread.join(timeout=2.0)
-                if pre_extra["reprompt"] is not None and hasattr(self.speaker, "play_pcm"):
-                    rp = pre_extra["reprompt"]
-                    self.speaker.play_pcm(rp[0], rp[1], rp[2], output_device=self.output_device)
+            # Speak greeting in ~200ms chunks so we can stop immediately on hangup or early ack
+            if self.audio_file and self.audio_file.exists():
+                print(f"[Audio File] Playing {self.audio_file}")
+                t_g = time.monotonic()
+                play_wav_file(self.audio_file, output_device=self.output_device)
+                greeting_seconds_played = round(time.monotonic() - t_g, 2)
+                greeting_total_seconds = max(greeting_seconds_played, 0.1)
+            else:
+                if pre_pcm is None and hasattr(self.speaker, "synthesize"):
+                    pre_pcm = self.speaker.synthesize(greeting)
+                if pre_pcm is not None:
+                    print(f"[Speaker] {greeting}")
+                    greeting_seconds_played, greeting_total_seconds, _ = play_pcm_chunked(
+                        pre_pcm[0], pre_pcm[1], pre_pcm[2],
+                        output_device=self.output_device,
+                        chunk_ms=200,
+                        should_stop=_poll_during_greeting,
+                    )
                 else:
-                    self._speak(reprompt_text)
-                print("[Bridge] Listening after reprompt...")
+                    print(f"[Speaker] {greeting}")
+                    t_g = time.monotonic()
+                    self._speak(greeting)
+                    greeting_seconds_played = round(time.monotonic() - t_g, 2)
+                    greeting_total_seconds = max(greeting_seconds_played, 0.1)
+
+            if early_chunks:
+                _poll_during_greeting()
+
+            if early_acknowledged:
+                acknowledged = True
+                cre_turns.append((len(dialogue_slots), list(early_chunks), " ".join(early_vosk)))
+                dialogue_slots.append(("CRE", ""))
+            elif not hung_up_by_cre:
+                print("[Bridge] Listening for acknowledgement ('Yes' / 'Haan')...")
                 acknowledged = self._listen_for_affirmative(audio_q, timeout=self.timeout)
+                tpk, _ = pcm16_stats(self._last_turn_chunks)
+                if tpk > peak_audio_level:
+                    peak_audio_level = tpk
+                if tpk >= 150 and first_audio_from_cre_at is None:
+                    first_audio_from_cre_at = datetime.now().isoformat(timespec="seconds")
+                if self._last_turn_vosk and not acknowledged:
+                    heard_issue_turn = True
                 cre_turns.append((len(dialogue_slots), list(self._last_turn_chunks), " ".join(self._last_turn_vosk)))
                 dialogue_slots.append(("CRE", ""))
+
+                if _check_hangup_signal():
+                    hung_up_by_cre = True
+
+                if not acknowledged and not hung_up_by_cre:
+                    print(f"[Speaker] {reprompt_text}")
+                    dialogue_slots.append(("AI", reprompt_text))
+                    while not audio_q.empty():
+                        audio_q.get_nowait()
+                    extra_thread.join(timeout=2.0)
+                    if pre_extra["reprompt"] is not None and hasattr(self.speaker, "play_pcm"):
+                        rp = pre_extra["reprompt"]
+                        play_pcm_chunked(rp[0], rp[1], rp[2], output_device=self.output_device,
+                                         chunk_ms=200, should_stop=_check_hangup_signal)
+                    else:
+                        self._speak(reprompt_text)
+                    if _check_hangup_signal():
+                        hung_up_by_cre = True
+                    else:
+                        print("[Bridge] Listening after reprompt...")
+                        acknowledged = self._listen_for_affirmative(audio_q, timeout=self.timeout)
+                        tpk2, _ = pcm16_stats(self._last_turn_chunks)
+                        if tpk2 > peak_audio_level:
+                            peak_audio_level = tpk2
+                        if tpk2 >= 150 and first_audio_from_cre_at is None:
+                            first_audio_from_cre_at = datetime.now().isoformat(timespec="seconds")
+                        if self._last_turn_vosk and not acknowledged:
+                            heard_issue_turn = True
+                        cre_turns.append((len(dialogue_slots), list(self._last_turn_chunks), " ".join(self._last_turn_vosk)))
+                        dialogue_slots.append(("CRE", ""))
+                        if _check_hangup_signal():
+                            hung_up_by_cre = True
 
             if acknowledged:
                 print(f"[Speaker] {goodbye_text}")
@@ -712,20 +1063,58 @@ class InteractiveSession:
                         audio_q.get_nowait()
                     print(f"[Bridge] Listening up to {int(self.issue_window_seconds)}s for any issues (or until call ends)...")
                     issue_chunks, issue_vosk = self._record_issue_window(audio_q, duration=self.issue_window_seconds)
+                    ipk, _ = pcm16_stats(issue_chunks)
+                    if ipk > peak_audio_level:
+                        peak_audio_level = ipk
                     if issue_chunks:
                         cre_turns.append((len(dialogue_slots), issue_chunks, issue_vosk))
                         dialogue_slots.append(("CRE", ""))
 
+        hangup_at = datetime.now().isoformat(timespec="seconds")
+        call_seconds = round(time.monotonic() - connected_mono, 2)
+        percent_heard = (
+            min(100.0, round(100.0 * greeting_seconds_played / greeting_total_seconds, 1))
+            if greeting_total_seconds > 0 else 0.0
+        )
+
         if acknowledged:
-            print("[Bridge] Acknowledged successfully.")
-            self.write_ack("acknowledged")
-            self._save_transcript(dialogue_slots, cre_turns, sample_rate, "acknowledged")
-            return True
+            outcome = "acknowledged"
+            ended_by = "acknowledged"
+        elif heard_issue_turn:
+            outcome = "issue_reported"
+            ended_by = "cre_hung_up" if hung_up_by_cre else "max_time"
+        elif percent_heard >= 60.0:
+            outcome = "reminded_full"
+            ended_by = "cre_hung_up" if hung_up_by_cre else "max_time"
         else:
-            print("[Bridge] No acknowledgement heard. Marking as interrupted.")
-            self.write_ack("interrupted")
-            self._save_transcript(dialogue_slots, cre_turns, sample_rate, "interrupted")
-            return False
+            outcome = "reminded_partial"
+            ended_by = "cre_hung_up" if hung_up_by_cre else "max_time"
+
+        all_cre_tokens = clean_tokens(
+            " ".join(early_vosk) + " " + " ".join(self._last_turn_vosk)
+        )
+        says_done = "done" in all_cre_tokens
+
+        metrics: dict[str, Any] = {
+            "connected_at": connected_at,
+            "first_audio_from_cre_at": first_audio_from_cre_at,
+            "greeting_started_at": greeting_started_at,
+            "greeting_seconds_played": round(greeting_seconds_played, 2),
+            "greeting_total_seconds": round(greeting_total_seconds, 2),
+            "percent_heard": percent_heard,
+            "cre_spoke": bool(first_audio_from_cre_at or acknowledged or heard_issue_turn),
+            "cre_text": "",
+            "says_done": says_done,
+            "ended_by": ended_by,
+            "call_seconds": call_seconds,
+            "hangup_at": hangup_at,
+            "peak_audio_level": peak_audio_level,
+        }
+
+        print(f"[Bridge] Outcome={outcome} ({percent_heard:.1f}% heard, ended_by={ended_by}).")
+        self.write_ack(outcome, metrics=metrics)
+        self._save_transcript(dialogue_slots, cre_turns, sample_rate, outcome, metrics=metrics)
+        return outcome == "acknowledged"
 
     def _record_issue_window(self, audio_q: queue.Queue[bytes], duration: float) -> tuple[list[bytes], str]:
         """Record any issues the CRE shares after goodbye until duration expires or call hangs up."""
@@ -749,7 +1138,7 @@ class InteractiveSession:
                 continue
             chunks.append(data)
             if self.recognizer is not None:
-                boosted = _boost_pcm16(data, gain=3.0)
+                boosted = normalize_pcm16(data)
                 is_final, text = self.recognizer.accept_waveform(boosted)
                 if text:
                     cleaned = text.strip()
@@ -762,6 +1151,8 @@ class InteractiveSession:
             final_text = self.recognizer.final_result()
             if final_text and final_text.strip():
                 vosk_parts.append(final_text.strip())
+        peak, rms = pcm16_stats(chunks)
+        print(f"[Audio Level] issue turn peak={peak}/32767 rms={rms:.1f}")
         return chunks, " ".join(vosk_parts)
 
     def _wait_for_go_or_hello(self, signal_file: Path, timeout: float = 90.0) -> bool:
@@ -778,16 +1169,12 @@ class InteractiveSession:
                 import sounddevice as sd
                 def _cb(indata, frames, time_info, status):
                     audio_q.put(bytes(indata))
-                stream = sd.RawInputStream(
-                    samplerate=self.recognizer.sample_rate,
-                    blocksize=4000,
-                    device=self.input_device,
-                    dtype="int16",
-                    channels=1,
-                    callback=_cb,
+                stream = _open_input_stream(
+                    sd, self.input_device, self.recognizer.sample_rate, _cb, blocksize_ms=250.0
                 )
                 stream.start()
-            except Exception:
+            except Exception as exc:
+                print(f"[warning] Pre-warm input stream unavailable for {self.input_device!r}: {exc}", file=sys.stderr)
                 stream = None
 
         try:
@@ -808,7 +1195,7 @@ class InteractiveSession:
                         # Ignore audio during first 3.5s while WhatsApp is opening/dialing
                         if time.monotonic() - start < 3.5:
                             continue
-                        boosted = _boost_pcm16(chunk, gain=3.0)
+                        boosted = normalize_pcm16(chunk)
                         _, txt = self.recognizer.accept_waveform(boosted)
                         if txt and len(txt.strip()) >= 2:
                             self._instant_hello_text = txt.strip()
@@ -893,7 +1280,7 @@ class InteractiveSession:
             except Exception:
                 pass
 
-            boosted = _boost_pcm16(data, gain=3.0)
+            boosted = normalize_pcm16(data)
             is_final, text = self.recognizer.accept_waveform(boosted)
             if text:
                 cleaned = text.strip()
@@ -904,25 +1291,28 @@ class InteractiveSession:
                 if is_final:
                     self._last_turn_vosk.append(cleaned)
                     last_speech_time = time.time()
-                if not heard_issue and has_affirmative(cleaned) and len(cleaned.split()) <= 3:
+                confs = getattr(self.recognizer, "last_confidences", None)
+                if not heard_issue and has_affirmative(cleaned, word_confidences=confs) and len(cleaned.split()) <= 3:
                     if is_final:
                         return "acknowledged"
                     if not ack_candidate_time:
                         ack_candidate_time = time.time()
-                elif len(cleaned) >= 2 and not has_affirmative(cleaned):
+                elif len(cleaned) >= 2 and not has_affirmative(cleaned, word_confidences=confs):
                     heard_issue = True
                     ack_candidate_time = 0.0
                     if last_speech_time == 0.0:
                         last_speech_time = time.time()
 
-        print(f"[Audio Level] max raw peak during listen window: {max_peak} / 32767")
+        peak, rms = pcm16_stats(self._last_turn_chunks)
+        print(f"[Audio Level] turn peak={peak}/32767 rms={rms:.1f}")
         # Check any trailing partial
         final_text = self.recognizer.final_result()
         if final_text:
             cleaned_final = final_text.strip()
             self._last_turn_vosk.append(cleaned_final)
             print(f"[Final Heard] '{cleaned_final}'")
-            if not heard_issue and has_affirmative(cleaned_final):
+            confs = getattr(self.recognizer, "last_confidences", None)
+            if not heard_issue and has_affirmative(cleaned_final, word_confidences=confs):
                 return "acknowledged"
             if len(cleaned_final) >= 2:
                 heard_issue = True
@@ -953,7 +1343,7 @@ class InteractiveSession:
             except Exception:
                 pass
 
-            boosted = _boost_pcm16(data, gain=3.0)
+            boosted = normalize_pcm16(data)
             is_final, text = self.recognizer.accept_waveform(boosted)
             if text:
                 cleaned = text.strip()
@@ -962,17 +1352,20 @@ class InteractiveSession:
                     last_partial = cleaned
                 if is_final:
                     self._last_turn_vosk.append(cleaned)
-                if has_affirmative(cleaned):
+                confs = getattr(self.recognizer, "last_confidences", None)
+                if has_affirmative(cleaned, word_confidences=confs):
                     if not is_final:
                         self._last_turn_vosk.append(cleaned)
                     return True
-        print(f"[Audio Level] max raw peak during listen window: {max_peak} / 32767")
+        peak, rms = pcm16_stats(self._last_turn_chunks)
+        print(f"[Audio Level] turn peak={peak}/32767 rms={rms:.1f}")
         final_text = self.recognizer.final_result()
         if final_text:
             cleaned_final = final_text.strip()
             self._last_turn_vosk.append(cleaned_final)
             print(f"[Final Heard] '{cleaned_final}'")
-            if has_affirmative(cleaned_final):
+            confs = getattr(self.recognizer, "last_confidences", None)
+            if has_affirmative(cleaned_final, word_confidences=confs):
                 return True
         return False
 
@@ -997,6 +1390,12 @@ def main() -> int:
                         help="Directory to save structured call transcripts (default: recordings/)")
     parser.add_argument("--transcript-file", type=Path, default=None,
                         help="File where the latest call transcript is written for dialer.py -> Excel")
+    parser.add_argument("--call-id", type=str, default=None,
+                        help="Per-call ID (defaults to DIALER_CALL_ID)")
+    parser.add_argument("--result-file", type=Path, default=None,
+                        help="Per-call result.json path (defaults to DIALER_RESULT_FILE)")
+    parser.add_argument("--script-style", choices=["short", "full"], default="full",
+                        help="Greeting script length: 'short' (~12s) or 'full' (~25s)")
     parser.add_argument("--timeout", type=float, default=8.0, help="Seconds to wait for speech acknowledgement")
     parser.add_argument("--issue-window", type=float, default=120.0,
                         help="Seconds to stay on the line after goodbye to record CRE issues (default: 120)")
@@ -1018,8 +1417,8 @@ def main() -> int:
     if args.preview:
         print("=== DIALOGUE PREVIEW ===")
         print(f"Target: {name} ({phone}) at {store}")
-        print("\n[Opening Prompt]")
-        print(compose_greeting(name, store, modules))
+        print(f"\n[Opening Prompt ({args.script_style})]")
+        print(compose_greeting(name, store, modules, style=args.script_style))
         print("\n[Reprompt if silent for 8s]")
         print(compose_reprompt(name))
         print("\n[Goodbye on 'Yes'/'Haan']")
@@ -1096,6 +1495,11 @@ def main() -> int:
     elif transcript_file is None and args.ack_file is not None:
         transcript_file = args.ack_file.with_name("last_transcript.txt")
 
+    call_id = args.call_id or os.environ.get("DIALER_CALL_ID", "")
+    result_file = args.result_file
+    if result_file is None and os.environ.get("DIALER_RESULT_FILE"):
+        result_file = Path(os.environ["DIALER_RESULT_FILE"])
+
     session = InteractiveSession(
         name=name,
         store=store,
@@ -1113,12 +1517,16 @@ def main() -> int:
         recordings_dir=args.recordings_dir,
         transcript_file=transcript_file,
         issue_window_seconds=args.issue_window,
+        call_id=call_id,
+        result_file=result_file,
+        script_style=args.script_style,
     )
 
     try:
         success = session.run_dialogue()
     except FileNotFoundError as e:
         print(f"[error] {e}", file=sys.stderr)
+        session.write_result_json("interrupted")
         if args.ack_file:
             args.ack_file.write_text("interrupted", encoding="utf-8")
         return 1

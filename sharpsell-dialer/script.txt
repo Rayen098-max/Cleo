@@ -4,6 +4,9 @@
 [greeting]
 Hello {name}, I am Cleo a senior AI assistant calling you regarding {store}. Your Pending SharpSell training platform modules for {modules} are still pending and the deadline is approaching fast, so please complete them today at the earliest. If you understood everything I said, say Yes to acknowledge this message. If you have any issues or difficulties, you can share them at the end of the call and we will work our best to resolve them.
 
+[greeting_short]
+Hello {name}, this is Cleo calling regarding {store}. Your SharpSell training for {modules} is still pending today. Please complete it at the earliest and say Yes to confirm.
+
 [reprompt]
 Are you still there, {name}? Please say Yes to confirm you understand.
 

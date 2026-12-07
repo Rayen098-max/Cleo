@@ -1,0 +1,9 @@
+{
+  "timezone": "Asia/Kolkata",
+  "windows": {
+    "morning": ["09:00", "12:00"],
+    "evening": ["17:00", "18:30"]
+  },
+  "skip_weekdays": ["Sunday"],
+  "holidays": []
+}
