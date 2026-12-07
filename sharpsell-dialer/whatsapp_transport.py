@@ -144,6 +144,24 @@ class UIABackend:
             )
         return wins[0].Name or "WhatsApp"
 
+    @staticmethod
+    def _bring_to_front(win: Any) -> None:
+        """Ensure a WhatsApp window is restored and in the foreground."""
+        try:
+            import win32con
+            import win32gui
+            hwnd = getattr(win, "NativeWindowHandle", 0)
+            if hwnd:
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        try:
+            win.SetFocus()
+        except Exception:
+            pass
+
     def click_voice_call(self, timeout: float = 8.0) -> bool:
         import uiautomation as auto
         auto.SetGlobalSearchTimeout(0.1)
@@ -151,56 +169,66 @@ class UIABackend:
         while time.monotonic() < deadline:
             wins = self._whatsapp_windows()
             for win in wins:
-                try:
-                    win.SetFocus()
-                except Exception:
-                    pass
+                self._bring_to_front(win)
                 for btn_name in ("Voice call", "Audio call"):
                     ctrl = win.ButtonControl(Name=btn_name, searchDepth=25)
                     if ctrl.Exists(0.1, 0.05):
                         self._invoke(ctrl)
-                        self._send_whatsapp_to_back_and_restore(wins)
                         return True
                 btn = self._find_button(win, self._is_voice_call_button, max_depth=24)
                 if btn is not None:
                     self._invoke(btn)
-                    self._send_whatsapp_to_back_and_restore(wins)
                     return True
             time.sleep(0.25)
         return False
 
     def click_end_call(self) -> bool:
         wins = self._whatsapp_windows()
+        ended_clicked = False
         for win in wins:
+            self._bring_to_front(win)
             btn = self._find_button(win, self._is_end_call_button)
             if btn is not None:
                 self._invoke(btn)
+                ended_clicked = True
+                break
+        if not ended_clicked:
+            for win in wins:
+                if (win.Name or "").strip().lower() in ("whatsapp", "voice call", "video call"):
+                    self._bring_to_front(win)
+                    close_btn = self._find_button(
+                        win, lambda n, aid: n.lower().strip() == "close", max_depth=5
+                    )
+                    if close_btn is not None:
+                        self._invoke(close_btn)
+                        ended_clicked = True
+                        break
+                    try:
+                        win.GetWindowPattern().Close()
+                        ended_clicked = True
+                        break
+                    except Exception:
+                        pass
+                    try:
+                        import win32con
+                        import win32gui
+                        hwnd = getattr(win, "NativeWindowHandle", 0)
+                        if hwnd:
+                            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                            ended_clicked = True
+                            break
+                    except Exception:
+                        pass
+        if not ended_clicked:
+            return False
+        # Wait briefly (up to 2.0s) for WhatsApp UI to confirm idle
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st, _ = parse_whatsapp_ui_state(self.inspect_state())
+            if st == "idle":
                 return True
-        # WhatsApp Beta renders the call popup as a separate 'Voice call' or 'WhatsApp' window
-        # whose Close button ends the call.
-        for win in wins:
-            if (win.Name or "").strip().lower() in ("whatsapp", "voice call", "video call"):
-                close_btn = self._find_button(
-                    win, lambda n, aid: n.lower().strip() == "close", max_depth=5
-                )
-                if close_btn is not None:
-                    self._invoke(close_btn)
-                    return True
-                try:
-                    win.GetWindowPattern().Close()
-                    return True
-                except Exception:
-                    pass
-                try:
-                    import win32con
-                    import win32gui
-                    hwnd = getattr(win, "NativeWindowHandle", 0)
-                    if hwnd:
-                        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                        return True
-                except Exception:
-                    pass
-        return False
+            time.sleep(0.2)
+        return True
 
     def inspect_state(self) -> WhatsAppUIState:
         import uiautomation as auto
@@ -254,10 +282,6 @@ class UIABackend:
                 if self._find_button(win, self._is_end_call_button, max_depth=6) is not None:
                     has_end = True
                     break
-
-        if has_call_win and not self._restored_after_popup:
-            self._send_whatsapp_to_back_and_restore(wins)
-            self._restored_after_popup = True
 
         return WhatsAppUIState(
             window_found=True,
