@@ -1,0 +1,29 @@
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Operational data, logs, and PII (phone numbers / transcripts / recordings)
+sharpsell-dialer/calls.log
+sharpsell-dialer/calls.dryrun.log
+sharpsell-dialer/dialer_state.json
+sharpsell-dialer/dialer_state.dryrun.json
+sharpsell-dialer/dialer.lock
+sharpsell-dialer/recordings/
+sharpsell-dialer/last_transcript.txt
+sharpsell-dialer/ack.txt
+sharpsell-dialer/signal.txt
+sharpsell-dialer/allowlist.txt
+sharpsell-dialer/allowlist_training.txt
+sharpsell-dialer/selftest.csv
+*.xlsx
+telecom.txt
+
+# Offline Vosk speech model (downloaded via setup_audio.py)
+sharpsell-dialer/model/
+sharpsell-dialer/model.zip
+
+# Local temp & scratch directories
+sharpsell-dialer/.freebuff/
+sharpsell-dialer/_finaltest/
+sharpsell-dialer/_vbtmp_noack/

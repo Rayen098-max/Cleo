@@ -1,0 +1,8 @@
+sounddevice>=0.5.0
+vosk>=0.3.45
+pywin32>=306
+uiautomation>=2.0.29
+edge-tts>=7.0.0
+miniaudio>=1.60
+numpy>=1.26.0
+pytest>=8.0.0
