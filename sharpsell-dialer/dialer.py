@@ -1060,7 +1060,7 @@ def wait_bridge_ack(path: str, timeout: int, sleep=time.sleep, on_poll=None) -> 
 
 @dataclass
 class Options:
-    answer_timeout: int = 45
+    answer_timeout: int = 35
     poll_interval: float = 1.0
     between_calls: int = 30
     max_attempts: int = 2
@@ -1118,6 +1118,7 @@ def wait_for_answer(transport: Transport, person: Person, opts: Options,
     start_time = monotonic()
     saw_dialing = False
     unknown_streak = 0
+    last_status_note = ""
     while monotonic() < deadline:
         snap = transport.snapshot()
         if snap.state == CALL_ACTIVE:
@@ -1145,11 +1146,16 @@ def wait_for_answer(transport: Transport, person: Person, opts: Options,
         unknown_streak = 0
         if snap.state in (CALL_DIALING, CALL_OFFHOOK):
             saw_dialing = True
+            if snap.note and snap.note != last_status_note:
+                last_status_note = snap.note
+                log("status", person, snap.note)
         elif snap.state == CALL_IDLE:
             # Android/WhatsApp can take a few seconds after dial() to show the call window.
             grace = 12.0 if transport.name == "whatsapp" else 5.0
-            if saw_dialing or (monotonic() - start_time >= grace):
-                log("call-ended", person, "call ended before answer")
+            if saw_dialing or (monotonic() - start_time >= grace) or (
+                snap.note and any(k in snap.note.lower() for k in ("unavailable", "declined", "not on whatsapp", "invalid", "no answer"))
+            ):
+                log("call-ended", person, snap.note or "call ended before answer")
                 return STATUS_NO_ANSWER
         sleep(opts.poll_interval)
     # Timeout: end the call only if it is confirmed ours.
@@ -1719,7 +1725,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="live state file (dry-run uses a .dryrun copy)")
     run.add_argument("--log", default=DEFAULT_LOG,
                      help="live call log (dry-run uses a .dryrun copy)")
-    run.add_argument("--answer-timeout", type=int, default=45)
+    run.add_argument("--answer-timeout", type=int, default=35)
     run.add_argument("--between-calls", type=int, default=30)
     run.add_argument("--max-attempts", type=int, default=2)
     run.add_argument("--cooldown-minutes", type=int, default=60)

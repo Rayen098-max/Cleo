@@ -167,3 +167,57 @@ def test_prewarm_signal_file_go_and_abort(tmp_path, monkeypatch):
     assert seen_signals == [str(sig_file)]
     assert sig_file.read_text(encoding="utf-8") == "go"
     assert store.status(people[0]) == dialer.STATUS_ACKNOWLEDGED
+
+
+def test_parse_whatsapp_screen_status_unavailable_and_ringing():
+    st_ring, note_ring = parse_whatsapp_ui_state(
+        WhatsAppUIState(True, False, ("Ringing",), has_call_window=True)
+    )
+    assert st_ring == "dialing"
+    assert "ringing" in note_ring
+
+    st_unavail, note_unavail = parse_whatsapp_ui_state(
+        WhatsAppUIState(True, False, ("Unavailable",), has_call_window=True)
+    )
+    assert st_unavail == "idle"
+    assert "unavailable" in note_unavail
+
+    st_invalid, _ = parse_whatsapp_ui_state(
+        WhatsAppUIState(True, False, ("Phone number shared via url is invalid.",))
+    )
+    assert st_invalid == "idle"
+
+
+def test_literal_call_wav_saved_in_recordings_dir(tmp_path):
+    import interactive_bridge as ib
+
+    rec_dir = tmp_path / "recordings"
+
+    class FakeSpeaker:
+        def speak(self, text, output_device=None):
+            pass
+
+    class FakeRec:
+        sample_rate = 16000
+
+        def accept_waveform(self, data):
+            return (False, "")
+
+        def final_result(self):
+            return ""
+
+    session = ib.InteractiveSession(
+        name="Saksham",
+        store="Store",
+        modules="WaveX",
+        speaker=FakeSpeaker(),
+        recognizer=FakeRec(),
+        phone="+919818773420",
+        recordings_dir=rec_dir,
+    )
+    session._full_call_chunks = [b"\x10\x00" * 1600]
+    session._save_transcript([("AI", "Hello")], [], 16000, "reminded_full")
+    wavs = list(rec_dir.glob("*.wav"))
+    txts = list(rec_dir.glob("*.txt"))
+    assert len(wavs) == 1
+    assert len(txts) == 1

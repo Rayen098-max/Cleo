@@ -735,6 +735,7 @@ class InteractiveSession:
         self._last_transcript: str = ""
         self._last_turn_chunks: list[bytes] = []
         self._last_turn_vosk: list[str] = []
+        self._full_call_chunks: list[bytes] = []
         self._instant_hello_text: str = ""
 
     def _save_transcript(
@@ -796,6 +797,11 @@ class InteractiveSession:
                 out_path = self.recordings_dir / f"{safe_name}_{digits}_{ts_file}.txt"
                 out_path.write_text(file_text, encoding="utf-8")
                 print(f"[Transcript] Saved to {out_path}")
+                if self._full_call_chunks:
+                    from stt_providers import save_pcm16_wav
+                    wav_out = self.recordings_dir / f"{safe_name}_{digits}_{ts_file}.wav"
+                    save_pcm16_wav(wav_out, b"".join(self._full_call_chunks), sample_rate=sample_rate)
+                    print(f"[Recording] Saved literal call audio to {wav_out}")
             except Exception as exc:
                 print(f"[warning] Failed to save transcript file: {exc}", file=sys.stderr)
 
@@ -897,11 +903,14 @@ class InteractiveSession:
 
         # Open microphone stream BEFORE greeting playback starts (P2 requirement 3)
         audio_q: queue.Queue[bytes] = queue.Queue()
+        self._full_call_chunks = []
 
         def _audio_callback(indata, frames, time_info, status):
             if status:
                 print(f"[audio status] {status}", file=sys.stderr)
-            audio_q.put(bytes(indata))
+            raw_b = bytes(indata)
+            self._full_call_chunks.append(raw_b)
+            audio_q.put(raw_b)
 
         sample_rate = self.recognizer.sample_rate
         try:
@@ -1156,62 +1165,8 @@ class InteractiveSession:
         return chunks, " ".join(vosk_parts)
 
     def _wait_for_go_or_hello(self, signal_file: Path, timeout: float = 90.0) -> bool:
-        """Wait for 'go' in signal_file OR instant speech ('hello') from the call audio."""
-        start = time.monotonic()
-        deadline = start + timeout
-
-        # Open input stream if recognizer + sounddevice are available so we can
-        # start speaking the instant the person says 'Hello?' (~0.2s latency!)
-        audio_q: queue.Queue[bytes] = queue.Queue()
-        stream = None
-        if self.recognizer is not None:
-            try:
-                import sounddevice as sd
-                def _cb(indata, frames, time_info, status):
-                    audio_q.put(bytes(indata))
-                stream = _open_input_stream(
-                    sd, self.input_device, self.recognizer.sample_rate, _cb, blocksize_ms=250.0
-                )
-                stream.start()
-            except Exception as exc:
-                print(f"[warning] Pre-warm input stream unavailable for {self.input_device!r}: {exc}", file=sys.stderr)
-                stream = None
-
-        try:
-            while time.monotonic() < deadline:
-                try:
-                    if signal_file.exists():
-                        val = signal_file.read_text(encoding="utf-8", errors="replace").strip().lower()
-                        if "go" in val:
-                            return True
-                        if "abort" in val:
-                            return False
-                except OSError:
-                    pass
-
-                if stream is not None:
-                    while not audio_q.empty():
-                        chunk = audio_q.get_nowait()
-                        # Ignore audio during first 3.5s while WhatsApp is opening/dialing
-                        if time.monotonic() - start < 3.5:
-                            continue
-                        boosted = normalize_pcm16(chunk)
-                        _, txt = self.recognizer.accept_waveform(boosted)
-                        if txt and len(txt.strip()) >= 2:
-                            self._instant_hello_text = txt.strip()
-                            print(f"[Instant Pickup] Heard '{txt}' -> starting Cleo immediately!")
-                            # Reset recognizer final state before listening for Yes later
-                            self.recognizer.final_result()
-                            return True
-                time.sleep(0.03)
-            return False
-        finally:
-            if stream is not None:
-                try:
-                    stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
+        """Wait strictly for 'go' or 'abort' in signal_file (never trigger on ringtone)."""
+        return self._wait_for_go_signal(signal_file, timeout=timeout)
 
     @staticmethod
     def _wait_for_go_signal(signal_file: Path, timeout: float = 90.0) -> bool:

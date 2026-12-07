@@ -21,6 +21,15 @@ from typing import Any, Callable, Optional
 
 _CALL_TIMER_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
 _DIALING_WORDS = ("calling", "ringing", "connecting", "waiting")
+_TERMINAL_CALL_WORDS = (
+    "unavailable",
+    "no answer",
+    "declined",
+    "call ended",
+    "couldn't place call",
+    "not on whatsapp",
+    "phone number shared via url is invalid",
+)
 _END_CALL_NAMES = ("end call", "hang up", "leave call", "disconnect")
 
 
@@ -169,20 +178,28 @@ class UIABackend:
                 return True
         # WhatsApp Beta renders the call popup as a separate 'Voice call' or 'WhatsApp' window
         # whose Close button ends the call.
-        if len(wins) > 1:
-            for win in wins:
-                if (win.Name or "").strip().lower() in ("whatsapp", "voice call", "video call"):
-                    close_btn = self._find_button(
-                        win, lambda n, aid: n.lower().strip() == "close", max_depth=5
-                    )
-                    if close_btn is not None:
-                        self._invoke(close_btn)
+        for win in wins:
+            if (win.Name or "").strip().lower() in ("whatsapp", "voice call", "video call"):
+                close_btn = self._find_button(
+                    win, lambda n, aid: n.lower().strip() == "close", max_depth=5
+                )
+                if close_btn is not None:
+                    self._invoke(close_btn)
+                    return True
+                try:
+                    win.GetWindowPattern().Close()
+                    return True
+                except Exception:
+                    pass
+                try:
+                    import win32con
+                    import win32gui
+                    hwnd = getattr(win, "NativeWindowHandle", 0)
+                    if hwnd:
+                        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
                         return True
-                    try:
-                        win.GetWindowPattern().Close()
-                        return True
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
         return False
 
     def inspect_state(self) -> WhatsAppUIState:
@@ -204,6 +221,8 @@ class UIABackend:
                     rect = win.BoundingRectangle
                     if wname in ("whatsapp", "voice call", "video call") and rect.width() >= 200 and rect.height() >= 200:
                         has_call_win = True
+                        # Read shallow status texts from the call popup (Calling/Ringing/Unavailable/etc.)
+                        self._walk_controls(win, texts, max_depth=12)
                         break
                 except Exception:
                     pass
@@ -217,6 +236,17 @@ class UIABackend:
                     break
             except Exception:
                 pass
+
+        # Also check for "not on whatsapp" / "invalid" dialog text if no popup is open
+        if not has_call_win:
+            for win in wins:
+                try:
+                    for term in ("Phone number shared via url is invalid.", "isn't on WhatsApp"):
+                        if win.TextControl(Name=term, searchDepth=18).Exists(0.01, 0.01):
+                            texts.append(term)
+                            break
+                except Exception:
+                    pass
 
         # Only check shallow End Call button if no call popup was detected yet
         if not texts and not has_call_win:
@@ -317,15 +347,20 @@ def parse_whatsapp_ui_state(ui: WhatsAppUIState) -> tuple[str, str]:
     if "• in call" in joined or "in call • click to return" in joined:
         return "active", "WhatsApp call active"
 
-    if ui.has_end_button:
+    if ui.has_end_button or ui.has_call_window:
         if _CALL_TIMER_RE.search(joined):
             return "active", "WhatsApp call timer active"
-        if any(w in joined for w in _DIALING_WORDS):
-            return "dialing", "WhatsApp call ringing/connecting"
+        for term in _TERMINAL_CALL_WORDS:
+            if term in joined:
+                return "idle", f"WhatsApp call {term}"
+        for w in _DIALING_WORDS:
+            if w in joined:
+                return "dialing", f"WhatsApp call {w}"
         return "dialing", "WhatsApp call window open"
 
-    if ui.has_call_window:
-        return "dialing", "WhatsApp call window open"
+    for term in _TERMINAL_CALL_WORDS:
+        if term in joined:
+            return "idle", f"WhatsApp {term}"
 
     return "idle", ""
 
