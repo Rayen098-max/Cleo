@@ -398,11 +398,11 @@ class StateStore:
         status = self.status(person)
         if status == STATUS_COMPLETED:
             return False  # training done; permanent until reset
-        if self.attempts_today(person) >= max_attempts:
+        if max_attempts > 0 and self.attempts_today(person) >= max_attempts:
             return False  # daily cap
         if status in REACHED_STATUSES and self.attempts_today(person) >= 1:
             return False  # reached today; a new day re-enables (not completion)
-        if window and self.attempted_in_window(person, window):
+        if max_attempts > 0 and window and self.attempted_in_window(person, window):
             return False  # max 1 call per person per window
         return True
 
