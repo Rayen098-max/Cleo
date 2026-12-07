@@ -129,3 +129,34 @@ def test_update_excel_result_writes_transcript_column(tmp_path):
     assert ws.cell(3, 12).value == excel_txt
     assert ws.cell(3, 12).alignment.wrap_text is True
     wb.close()
+
+
+def test_load_pending_from_store_training_tracker_schema(tmp_path):
+    xlsx = tmp_path / "Store_Training_Tracker.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Training Tracker"
+    ws.append([
+        "Name", "Designation", "Phone Number", "Email", "Store Name",
+        "WaveX", "Pillow", "Chair", "FM Attach Mattress", "Price-First Chair", "Pillow Attach",
+        "Modules Assigned", "Modules Done", "Modules Left",
+    ])
+    ws.append([
+        "Pending User", "Store Manager", "9818773420", "a@b.com", "DwarkaSector12_Delhi",
+        "Not started", "Post pending", "Done", "Not assigned", "Not assigned", "Not assigned",
+        9, 3, None,
+    ])
+    ws.append([
+        "Done User", "Store Manager", "9844494141", "c@d.com", "NehruNagar_Hubballi",
+        "Done", "Done", "Done", "Not assigned", "Not assigned", "Not assigned",
+        9, 9, 0,
+    ])
+    wb.save(xlsx)
+    wb.close()
+
+    pending, skipped = load_pending_from_excel(xlsx)
+    assert len(pending) == 1
+    assert pending[0]["phone"] == "+919818773420"
+    assert pending[0]["store"] == "DwarkaSector12 Delhi"
+    assert pending[0]["pending_modules"] == "WaveX; Pillow"
+    assert "Done User" in skipped

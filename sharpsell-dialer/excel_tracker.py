@@ -59,6 +59,32 @@ def load_pending_from_excel(xlsx_path: str | Path) -> tuple[list[dict[str, str]]
     col_post = hmap.get("post assessment")
     col_cat = hmap.get("category")
     col_resp = hmap.get("call response")
+    col_modules_left = hmap.get("modules left")
+
+    # Store_Training_Tracker.xlsx module columns (plus legacy Training_Status columns)
+    legacy_module_cols = (
+        ("Pre Assessment", col_pre),
+        ("AI as a Trainer", col_ai),
+        ("Post Assessment", col_post),
+    )
+    tracker_module_names = (
+        "WaveX",
+        "Pillow",
+        "Chair",
+        "FM Attach Mattress",
+        "Price-First Chair",
+        "Pillow Attach",
+    )
+    tracker_module_cols = [
+        (label, hmap.get(label.lower()))
+        for label in tracker_module_names
+        if hmap.get(label.lower()) is not None
+    ]
+    active_module_cols = (
+        [(label, idx) for label, idx in legacy_module_cols if idx is not None]
+        or tracker_module_cols
+    )
+    done_or_unassigned = {"completed", "done", "not assigned", "n/a", "na"}
 
     pending: list[dict[str, str]] = []
     skipped: list[str] = []
@@ -88,14 +114,10 @@ def load_pending_from_excel(xlsx_path: str | Path) -> tuple[list[dict[str, str]]
 
         # Build list of pending modules
         mods: list[str] = []
-        for label, cidx in (
-            ("Pre Assessment", col_pre),
-            ("AI as a Trainer", col_ai),
-            ("Post Assessment", col_post),
-        ):
+        for label, cidx in active_module_cols:
             if cidx is not None and cidx < len(row):
                 status = str(row[cidx] or "").strip().lower()
-                if status and status != "completed":
+                if status and status not in done_or_unassigned:
                     mods.append(label)
 
         if not mods and cat:
@@ -105,11 +127,20 @@ def load_pending_from_excel(xlsx_path: str | Path) -> tuple[list[dict[str, str]]
                 continue
             mods.append("SharpSell Training")
 
+        if not mods and col_modules_left is not None and col_modules_left < len(row):
+            left_val = row[col_modules_left]
+            if isinstance(left_val, (int, float)) and left_val > 0:
+                mods.append("SharpSell Training")
+
         if not mods:
             skipped.append(name)
             continue
 
-        phone = _normalize_indian(raw_phone)
+        try:
+            phone = _normalize_indian(raw_phone)
+        except ValueError:
+            skipped.append(name)
+            continue
         if phone in seen_phones:
             continue
         seen_phones.add(phone)
