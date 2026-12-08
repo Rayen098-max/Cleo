@@ -40,3 +40,11 @@ sharpsell-dialer/sharpsell_messenger_gui/assets/
 sharpsell-dialer/sharpsell_messenger_gui/config.local.yaml
 sharpsell-dialer/sharpsell_messenger_gui/skip_list.csv
 sharpsell-dialer/sharpsell_messenger_gui/STOP
+
+# Node wa_bridge & post-call messenger artifacts
+sharpsell-dialer/wa_bridge/node_modules/
+sharpsell-dialer/wa_bridge/baileys_auth/
+sharpsell-dialer/wa_bridge/.wwebjs_auth/
+sharpsell-dialer/wa_bridge/.wwebjs_cache/
+sharpsell-dialer/message_proofs/
+sharpsell-dialer/messenger_state.json

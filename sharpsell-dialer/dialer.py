@@ -1060,12 +1060,13 @@ def wait_bridge_ack(path: str, timeout: int, sleep=time.sleep, on_poll=None) -> 
 
 @dataclass
 class Options:
-    answer_timeout: int = 35
+    answer_timeout: int = 40
     poll_interval: float = 1.0
-    between_calls: int = 30
+    between_calls: int = 10
     max_attempts: int = 2
     cooldown_minutes: int = 60
     max_call_seconds: int = 300   # 0 = never force-hangup after pickup
+    call_watchdog_seconds: int = 360  # hard per-call watchdog timeout
     on_pickup: str | None = None
     on_end: str | None = None
     bridge_ack_file: str | None = None  # legacy optional ack file
@@ -1076,7 +1077,7 @@ class Options:
     window_mode: str = "off"  # off | morning | evening | auto
     force_window: bool = False
     schedule_path: str | None = None
-    between_calls_jitter: tuple[float, float] = (20.0, 40.0)
+    between_calls_jitter: tuple[float, float] = (0.0, 0.0)
     excel_path: str | None = None  # optional Excel sheet to update live
     live: bool = False
 
@@ -1223,8 +1224,10 @@ def monitor_call(transport: Transport, person: Person, opts: Options,
     """After a confirmed handoff, wait until the call ends. Hangs up at the
     cap ONLY while the call remains confirmed ours; on any ambiguity it waits
     up to 60s for idle without hanging up, then aborts the campaign."""
-    deadline = (monotonic() + opts.max_call_seconds
-                if opts.max_call_seconds > 0 else None)
+    cap_s = opts.max_call_seconds if opts.max_call_seconds > 0 else 0
+    if opts.call_watchdog_seconds > 0:
+        cap_s = min(cap_s, opts.call_watchdog_seconds) if cap_s > 0 else opts.call_watchdog_seconds
+    deadline = monotonic() + cap_s if cap_s > 0 else None
     while True:
         sleep(max(opts.poll_interval, 2.0))
         snap = transport.snapshot()
@@ -1331,8 +1334,10 @@ def _wait_for_bridge_process(proc, call_id: str, result_file: Path,
                              monotonic=time.monotonic) -> tuple[str, dict | None]:
     """Wait for the bridge Popen process to exit (up to max_call_seconds),
     signaling CRE hangup if the line returns to idle, and validate result.json."""
-    deadline = (monotonic() + opts.max_call_seconds
-                if opts.max_call_seconds > 0 else None)
+    cap_s = opts.max_call_seconds if opts.max_call_seconds > 0 else 0
+    if opts.call_watchdog_seconds > 0:
+        cap_s = min(cap_s, opts.call_watchdog_seconds) if cap_s > 0 else opts.call_watchdog_seconds
+    deadline = monotonic() + cap_s if cap_s > 0 else None
     poll_step = min(max(opts.poll_interval, 0.1), 0.5)
     timed_out = False
     while proc.poll() is None:
@@ -1391,10 +1396,59 @@ def _wait_for_bridge_process(proc, call_id: str, result_file: Path,
     return STATUS_INTERRUPTED, None
 
 
+def print_final_summary(people: list[Person], store: StateStore, logger: CallLogger, elapsed_s: float) -> dict[str, int]:
+    """Print and return final campaign summary table."""
+    total = len(people)
+    called = 0
+    answered = 0
+    not_answered = 0
+    failed = 0
+    never_attempted = 0
+    for p in people:
+        st = store.status(p)
+        atts = store.attempts_today(p)
+        if atts > 0 or st != STATUS_PENDING:
+            called += 1
+        else:
+            never_attempted += 1
+        if st in REACHED_STATUSES or st == STATUS_COMPLETED:
+            answered += 1
+        elif st in (STATUS_NO_ANSWER, STATUS_NOT_CONNECTED):
+            not_answered += 1
+        elif st in (STATUS_FAILED, STATUS_HANDOFF_FAILED, STATUS_INTERRUPTED, STATUS_TECHNICAL_FAILURE):
+            failed += 1
+
+    table = (
+        f"total={total}, called={called}, answered={answered}, "
+        f"not_answered={not_answered}, failed={failed}, never_attempted={never_attempted}, "
+        f"elapsed={elapsed_s:.1f}s"
+    )
+    logger.log("done", detail=table)
+    print(
+        "\n=== FINAL CAMPAIGN SUMMARY ===\n"
+        f"  Total           : {total}\n"
+        f"  Called          : {called}\n"
+        f"  Answered        : {answered}\n"
+        f"  Not answered    : {not_answered}\n"
+        f"  Failed          : {failed}\n"
+        f"  Never attempted : {never_attempted}\n"
+        f"  Total run time  : {elapsed_s:.1f}s"
+    )
+    return {
+        "total": total,
+        "called": called,
+        "answered": answered,
+        "not_answered": not_answered,
+        "failed": failed,
+        "never_attempted": never_attempted,
+    }
+
+
 def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                  opts: Options, logger: CallLogger, sleep=time.sleep,
                  monotonic=time.monotonic, now=None, rng=None) -> int:
     """Dial each eligible person, hand off on confirmed answer. Fail closed."""
+    campaign_start = monotonic()
     cleanup_old_runs(opts.runs_dir, max_age_days=14)
     schedule = load_schedule(opts.schedule_path)
     rng = rng or random.Random()
@@ -1667,25 +1721,31 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                         sleep(opts.settle_seconds)
 
             if idx < len(remaining) - 1 or next_round:
-                if opts.window_mode != "off" and opts.between_calls > 0:
-                    j_lo, j_hi = opts.between_calls_jitter
+                j_lo, j_hi = opts.between_calls_jitter
+                if j_hi > 0 and opts.between_calls > 0:
                     wait_s = max(float(opts.between_calls), rng.uniform(j_lo, j_hi))
                     sleep(wait_s)
                 else:
                     sleep(opts.between_calls)
+        # Verification & re-dial loop: ensure no eligible number was skipped/never attempted
+        if not next_round:
+            unverified = [
+                p for p in people
+                if store.eligible(p, opts.max_attempts, window=active_win)
+                and store.status(p) in (STATUS_PENDING, STATUS_FAILED, STATUS_INTERRUPTED)
+            ]
+            if unverified:
+                logger.log("verify", detail=f"re-dialing {len(unverified)} unverified/non-final number(s)")
+                next_round = unverified
         remaining = next_round
-        if remaining and round_no < opts.max_attempts:
-            logger.log("cooldown", detail=f"waiting {opts.cooldown_minutes} min "
-                                          f"before retrying {len(remaining)}")
-            sleep(opts.cooldown_minutes * 60)
+        if remaining and (opts.max_attempts == 0 or round_no < opts.max_attempts):
+            if opts.cooldown_minutes > 0 and opts.window_mode == "off":
+                logger.log("cooldown", detail=f"waiting {opts.cooldown_minutes} min "
+                                              f"before retrying {len(remaining)}")
+                sleep(opts.cooldown_minutes * 60)
         elif remaining:
             break  # attempt limit reached
-    summary = store.data["people"]
-    counts: dict[str, int] = {}
-    for rec in summary.values():
-        key = rec.get("status", STATUS_PENDING)
-        counts[key] = counts.get(key, 0) + 1
-    logger.log("done", detail=", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    print_final_summary(people, store, logger, monotonic() - campaign_start)
     return EXIT_OK
 
 
@@ -1725,8 +1785,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="live state file (dry-run uses a .dryrun copy)")
     run.add_argument("--log", default=DEFAULT_LOG,
                      help="live call log (dry-run uses a .dryrun copy)")
-    run.add_argument("--answer-timeout", type=int, default=35)
-    run.add_argument("--between-calls", type=int, default=30)
+    run.add_argument("--answer-timeout", type=int, default=40)
+    run.add_argument("--between-calls", type=int, default=10)
     run.add_argument("--max-attempts", type=int, default=2)
     run.add_argument("--cooldown-minutes", type=int, default=60)
     run.add_argument("--max-call-seconds", type=int, default=300,
@@ -1745,6 +1805,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="path to schedule.json (defaults to sharpsell-dialer/schedule.json)")
     run.add_argument("--reset-state", action="store_true",
                      help="explicitly clear dialer_state.json before starting")
+    run.add_argument("--no-messenger", action="store_true",
+                     help="skip automatic post-call WhatsApp messenger for non-pickups")
     run.add_argument("--on-pickup", default=None,
                      help="command (no shell) to start on CONFIRMED pickup - "
                           "your AI bridge. Gets DIALER_* env vars. Wrap .bat "
@@ -2083,7 +2145,22 @@ def main(argv: list[str] | None = None) -> int:
             logger.log("warning", detail="previous run did not finish cleanly; "
                                          "if it stopped mid-call, check the "
                                          "phone and 'status' before continuing")
-        return run_campaign(people, transport, store, opts, logger)
+        rc = run_campaign(people, transport, store, opts, logger)
+        if rc == EXIT_OK and not args.no_messenger:
+            try:
+                import messenger as post_messenger
+                post_messenger.run_after_dialer(
+                    people=people,
+                    store=store,
+                    live=args.live,
+                    excel_path=args.excel,
+                )
+            except ImportError:
+                pass
+        return rc
+    except KeyboardInterrupt:
+        logger.log("abort", detail="stopped by Ctrl+C; state saved")
+        return EXIT_ABORTED
     finally:
         store.end_run()
         lock.release()

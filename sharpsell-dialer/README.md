@@ -242,3 +242,28 @@ hook safety (no shell, sanitized env, Windows backslash paths), abort
 behavior, dry-run file isolation, the run lock, and the force-hangup cap.
 All transports in tests are fakes; on-device behavior is verified only by
 the first live check above.
+
+---
+
+## Post-Call WhatsApp Messenger (`messenger.py` + `wa_bridge/`)
+
+After `dialer.py` finishes (with 40s ring wait, verification re-dial loop, and 10s between-calls idle), `messenger.py` runs automatically for numbers that did not pick up (`no_answer` / `not_connected` / `failed`), using `message.txt` (`{name}`, `{module}`). Pass `--no-messenger` to skip it, or run `python messenger.py --dry-run` standalone.
+
+### Windows Setup (Node.js + Python)
+```powershell
+cd sharpsell-dialer
+pip install -r requirements.txt
+cd wa_bridge
+npm.cmd install
+```
+*(We installed `@whiskeysockets/baileys` and `whatsapp-web.js` via `npm` in `wa_bridge/` rather than raw git clones so dependencies stay isolated and reproducible.)*
+
+### Baileys vs `whatsapp-web.js` (5-line comparison)
+1. **Baileys** (`@whiskeysockets/baileys`) connects over WebSocket with no browser, giving fast `sent`/`delivered`/`read` acks.
+2. **`whatsapp-web.js`** drives WhatsApp Web via Puppeteer, which is heavier but can capture real chat screenshots (`message_proofs/`).
+3. `wa_bridge/bridge.js` uses **Baileys** as the primary engine for speed & delivery acks, and **`whatsapp-web.js`** for real chat proof screenshots.
+4. Your existing `whatsapp_transport.py` remains the last fallback.
+5. **Ban risk**: Unofficial WhatsApp automation can get your number banned—`messenger.py` adds an 8–20s random delay, a 150/day cap, messages only non-pickups from the current run, and stops on any warning/logout.
+
+See [docs/freepbx-evaluation.md](docs/freepbx-evaluation.md) for why `PJL-Telecom/freepbx-simple-dialer` was not integrated.
+

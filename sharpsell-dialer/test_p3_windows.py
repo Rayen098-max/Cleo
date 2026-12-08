@@ -105,6 +105,7 @@ def test_campaign_exits_cleanly_outside_window_and_respects_jitter(tmp_path, mon
         answer_timeout=10,
         poll_interval=0.5,
         between_calls=20,
+        between_calls_jitter=(20.0, 40.0),
         max_attempts=2,
         on_pickup="python interactive_bridge.py",
         window_mode="auto",

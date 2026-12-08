@@ -1,0 +1,1 @@
+Hi {name}, this is Rayen from The Sleep Company. Your SharpSell training module ({module}) is still pending. Please complete it today. Thank you.
