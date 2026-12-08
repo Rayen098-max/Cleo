@@ -20,8 +20,19 @@ MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
 MODEL_ZIP = Path(__file__).resolve().parent / "model.zip"
 
 
+VIRTUAL_DEVICE_HINTS = ("cable input", "cable output", "voicemeeter")
+PHONE_HEADSET_HINTS = ("bluetooth", "hands-free", "handsfree", "headset", "airpods")
+
+
 def list_audio_devices() -> None:
-    print("=== Audio Input/Output Devices ===")
+    """List this laptop's audio devices.
+
+    The campaign is laptop-only: calls run through WhatsApp Desktop and the AI
+    voice path uses the free virtual cables (VB-Cable / Voicemeeter), so a
+    Bluetooth phone headset is never part of the setup and is called out as
+    unused here.
+    """
+    print("=== Laptop audio devices (VB-Cable / Voicemeeter) ===")
     try:
         import sounddevice as sd
         devices = sd.query_devices()
@@ -36,9 +47,16 @@ def list_audio_devices() -> None:
             if out_ch > 0:
                 kind.append(f"OUTPUT ({out_ch} ch)")
             kind_str = " | ".join(kind)
-            is_bt = "bluetooth" in name.lower() or "hands-free" in name.lower() or "headset" in name.lower()
-            tag = " [BLUETOOTH CANDIDATE]" if is_bt else ""
+            low = name.lower()
+            if any(h in low for h in VIRTUAL_DEVICE_HINTS):
+                tag = " [USED BY THE AI VOICE PATH]"
+            elif any(h in low for h in PHONE_HEADSET_HINTS):
+                tag = " [IGNORED - phone/Bluetooth headset, not part of the laptop path]"
+            else:
+                tag = ""
             print(f"  [{idx:2d}] {name} -> {kind_str}{tag}")
+        print("\nThe dialer only uses CABLE Input / CABLE Output (or Voicemeeter Out B1)")
+        print("for the AI voice; no phone or Bluetooth headset is required.")
     except ImportError:
         print("sounddevice not installed. Run: pip install sounddevice")
     except Exception as e:

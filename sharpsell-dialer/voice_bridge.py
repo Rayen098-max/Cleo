@@ -27,7 +27,8 @@ What the ack proves, and what it does NOT:
     self-test on your own second number before any staff list.
 
 One-way by design: there is no listening here. A two-way AI conversation
-would need audio in as well, which ADB does not provide; see README.md.
+would need audio in from the call as well, which the laptop path cannot
+provide; see README.md.
 
 Usage (space-free relative paths, run from this folder):
 

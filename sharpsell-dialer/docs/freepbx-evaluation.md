@@ -11,10 +11,10 @@
 ## What it would cost
 - **Server & stack**: Requires a Linux host running **FreePBX 17 / Asterisk**, **PHP 7.4+**, **MySQL/MariaDB**, **Asterisk Manager Interface (AMI)**, `sox`, and an AGI script (`simpledialer_update.php`). It does **not** run natively on a Windows laptop.
 - **Telephony**: Requires a **SIP trunk or VoIP line** to place outbound PSTN calls.
-- **Setup & maintenance**: Provisioning and securing FreePBX + AMI + SIP routing takes significant setup time compared to plugging an Android phone over USB (`adb`).
+- **Setup & maintenance**: Provisioning and securing FreePBX + AMI + SIP routing takes significant setup time compared to using the WhatsApp Desktop app already linked on the laptop.
 
 ## Does it break the free-only rule?
-**Yes.** While the PHP module itself is open-source, placing real calls through FreePBX/Asterisk requires a **SIP trunk / VoIP provider** (paid per-minute or monthly channel fees). Our existing ADB + SIM setup (and WhatsApp Desktop) uses the phone's existing SIM plan at **$0 extra cost**.
+**Yes.** While the PHP module itself is open-source, placing real calls through FreePBX/Asterisk requires a **SIP trunk / VoIP provider** (paid per-minute or monthly channel fees). The WhatsApp Desktop path already uses the number's existing plan at **$0 extra cost**.
 
 ## What we reused in Python
 Instead of integrating the PHP module, we adopted its best ideas natively in `dialer.py`:

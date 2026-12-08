@@ -1,0 +1,9 @@
+{
+  "daily_cap": 40,
+  "gap_seconds": [20, 60],
+  "variants": [
+    "Hi {name}, this is Rayen from The Sleep Company. We tried calling you about your pending SharpSell training ({module}). Please complete it today. Thank you.",
+    "Hello {name}, Rayen here from The Sleep Company. Your SharpSell modules ({module}) are still pending from today's follow-up call. Kindly finish them today.",
+    "Hi {name}, we could not reach you by phone regarding the pending SharpSell training ({module}). Please complete those modules today. - Rayen, The Sleep Company"
+  ]
+}

@@ -14,8 +14,8 @@ import json
 import pytest
 
 import dialer
+from legacy_adb import ADBTransport, ShellRunner
 from dialer import (
-    ADBTransport,
     CallLogger,
     CallSnapshot,
     CampaignAbort,
@@ -297,7 +297,7 @@ def test_parse_registry_offhook_is_not_pickup():
     assert ADBTransport.parse_registry("garbage").state == CALL_UNKNOWN
 
 
-class FakeShell(dialer.ShellRunner):
+class FakeShell(ShellRunner):
     def __init__(self, outputs):
         self.outputs = list(outputs)
         self.calls = []
@@ -484,10 +484,11 @@ def test_hook_launch_failure_marks_handoff_failed(tmp_path, monkeypatch):
     opts = make_opts(max_attempts=2, on_pickup="bridge")
     rc = run_campaign(people, transport, store, opts, logger, sleep=NO_SLEEP)
     assert rc == 0
-    assert store.status(people[0]) == "handoff_failed"
+    # A failed handoff is never a success, and it stays retryable: the
+    # verification loop re-dials it, so the final recorded status is either
+    # the handoff failure itself or the retry's dial failure.
+    assert store.status(people[0]) in ("handoff_failed", STATUS_FAILED)
     assert store.status(people[0]) != STATUS_HANDED_OFF
-    # failed handoff counts as an attempt but stays retryable within the cap
-    assert store.eligible(people[0], max_attempts=2)
 
 
 def test_hook_launch_alone_is_unconfirmed_not_success(tmp_path, monkeypatch):

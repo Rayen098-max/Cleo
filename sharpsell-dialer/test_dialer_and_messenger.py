@@ -180,5 +180,5 @@ def test_messenger_only_for_non_pickups_and_saves_proof(tmp_path):
     assert all(p.exists() for p in fake_bridge.proofs)
     # Proof filename has masked number and timestamp
     assert all("xxxxx" in p.name and "20261208_120000" in p.name for p in fake_bridge.proofs)
-    # Random 8-20s delay between messages
-    assert any(8.0 <= s <= 20.0 for s in sleeps)
+    # Random 20-60s delay between messages (ban protection, never shortened)
+    assert any(20.0 <= s <= 60.0 for s in sleeps)

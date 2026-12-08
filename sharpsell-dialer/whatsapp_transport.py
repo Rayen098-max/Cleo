@@ -162,6 +162,60 @@ class UIABackend:
         except Exception:
             pass
 
+    def open_chat(self, phone: str) -> None:
+        """Open (or focus) the chat for a number in WhatsApp Desktop."""
+        digits = re.sub(r"\D", "", str(phone or ""))
+        if len(digits) == 10:
+            digits = "91" + digits
+        self._capture_foreground()
+        os.startfile(f"whatsapp://send?phone={digits}")  # type: ignore[attr-defined]
+
+    def find_text(self, fragment: str, timeout: float = 5.0) -> bool:
+        """True when a WhatsApp window shows text containing `fragment`."""
+        needle = " ".join((fragment or "").split()).lower()
+        if not needle:
+            return False
+        try:
+            import uiautomation as auto
+        except Exception:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            auto.SetGlobalSearchTimeout(0.0)
+            for win in self._whatsapp_windows():
+                texts: list[str] = []
+                self._walk_controls(win, texts, max_depth=30)
+                if any(needle in t.lower() for t in texts):
+                    return True
+            time.sleep(0.25)
+        return False
+
+    def screenshot(self, out_path: str) -> bool:
+        """Save a PNG of the WhatsApp window. Returns False (never raises) when
+        Pillow or the window is unavailable - proof is optional."""
+        try:
+            from PIL import ImageGrab
+        except Exception as exc:
+            print(f"[Messenger] screenshot skipped (Pillow unavailable): {exc}")
+            return False
+        wins = self._whatsapp_windows()
+        if not wins:
+            return False
+        try:
+            rect = wins[0].BoundingRectangle
+            box = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+            if box[2] <= box[0] or box[3] <= box[1]:
+                box = None
+            img = ImageGrab.grab(bbox=box)
+            folder = os.path.dirname(out_path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            img.save(out_path)
+            return True
+        except Exception as exc:
+            print(f"[Messenger] screenshot failed (non-fatal): {exc}")
+            return False
+
     def click_voice_call(self, timeout: float = 8.0) -> bool:
         import uiautomation as auto
         auto.SetGlobalSearchTimeout(0.1)

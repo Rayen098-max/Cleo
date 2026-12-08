@@ -1,23 +1,36 @@
 #!/usr/bin/env node
 /**
  * Local Node.js WhatsApp bridge for Cleo (sharpsell-dialer).
- * Supports both:
- *   - @whiskeysockets/baileys (fast WebSocket delivery acks, no browser)
- *   - whatsapp-web.js (Puppeteer WhatsApp Web + real chat screenshots)
  *
- * Protocol: newline-delimited JSON on stdin/stdout.
- * Commands:
+ * Primary engine: @whiskeysockets/baileys (WebSocket, no browser, fast acks).
+ * Optional engine: whatsapp-web.js (Puppeteer) for browser screenshots ONLY -
+ * it is never started in "auto" mode, so a Baileys send can never trigger a
+ * second QR prompt.
+ *
+ * Protocol: newline-delimited JSON on stdin/stdout, every reply carries the
+ * request `id` so the Python side can match replies and drop stale ones.
  *   { "id": 1, "cmd": "status" }
  *   { "id": 2, "cmd": "send", "phone": "+919876543210", "text": "..." }
- *   { "id": 3, "cmd": "screenshot", "phone": "+919876543210", "out_path": "..." }
- *   { "id": 4, "cmd": "proof", "phone": "+919876543210", "message_id": "...", "out_path": "..." }
- *   { "id": 5, "cmd": "quit" }
+ *   { "id": 3, "cmd": "proof", "phone": "...", "message_id": "...", "out_path": "..." }
+ *   { "id": 4, "cmd": "quit" }
+ *
+ * A screenshot is optional proof: it is capped at 25s and can never turn a
+ * delivered Baileys message into a failure.
  */
 
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 const qrcode = require("qrcode-terminal");
+
+const PROOF_TIMEOUT_MS = 25000;
+const READY_TIMEOUT_MS = 60000;
+// Baileys DisconnectReason.restartRequired - sent once right after pairing.
+const RESTART_REQUIRED = 515;
+
+function log(tag, ...args) {
+  console.error(`[${tag}]`, ...args);
+}
 
 function findBrowserExe() {
   const candidates = [
@@ -39,7 +52,7 @@ function toDigits(phone) {
 }
 
 function mapBaileysAck(status) {
-  // Baileys WAMessageStatus: 2=SERVER_ACK(sent), 3=DELIVERY_ACK(delivered), 4=READ(read)
+  // Baileys WAMessageStatus: 2=SERVER_ACK(sent), 3=DELIVERY_ACK(delivered), 4=READ
   if (status >= 4) return "read";
   if (status === 3) return "delivered";
   if (status === 2) return "sent";
@@ -53,78 +66,131 @@ function mapWwebjsAck(ack) {
   return "pending";
 }
 
+async function withTimeout(promise, ms, fallback) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 class BaileysEngine {
   constructor(authDir) {
     this.authDir = authDir;
     this.sock = null;
+    this.mod = null;
+    this.state = null;
+    this.saveCreds = null;
+    this.version = undefined;
     this.ready = false;
     this.loggedOut = false;
     this.warning = "";
+    this.qrShown = false;
     this.acks = new Map();
   }
 
   async start() {
-    const {
-      default: makeWASocket,
-      useMultiFileAuthState,
-      DisconnectReason,
-      fetchLatestBaileysVersion,
-    } = require("@whiskeysockets/baileys");
-
+    this.mod = require("@whiskeysockets/baileys");
+    const { useMultiFileAuthState, fetchLatestBaileysVersion } = this.mod;
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-    let version;
+    this.state = state;
+    this.saveCreds = saveCreds;
     try {
       const v = await fetchLatestBaileysVersion();
-      version = v.version;
-    } catch {
-      version = undefined;
+      this.version = v.version;
+    } catch (err) {
+      log("Baileys", "version lookup failed, using library default:", err.message);
     }
-
-    const connect = () => {
-      this.sock = makeWASocket({
-        version,
-        auth: state,
-        printQRInTerminal: false,
-      });
-
-      this.sock.ev.on("creds.update", saveCreds);
-
-      this.sock.ev.on("connection.update", (update) => {
-        const { connection, lastDisconnect, qr } = update;
-        if (qr) {
-          console.error("[Baileys] Scan QR code to log in:");
-          qrcode.generate(qr, { small: true }, (out) => console.error(out));
-        }
-        if (connection === "open") {
-          this.ready = true;
-          this.loggedOut = false;
-        } else if (connection === "close") {
-          this.ready = false;
-          const code = lastDisconnect?.error?.output?.statusCode;
-          if (code === DisconnectReason.loggedOut) {
-            this.loggedOut = true;
-            this.warning = "WhatsApp session logged out";
-          } else {
-            setTimeout(connect, 2000);
-          }
-        }
-      });
-
-      this.sock.ev.on("messages.update", (updates) => {
-        for (const u of updates) {
-          const id = u.key?.id;
-          const st = u.update?.status;
-          if (id && typeof st === "number") {
-            this.acks.set(id, mapBaileysAck(st));
-          }
-        }
-      });
-    };
-
-    connect();
+    this.connect();
   }
 
-  async waitReady(timeoutMs = 30000) {
+  closeSocket() {
+    if (!this.sock) return;
+    try {
+      this.sock.ev.removeAllListeners("connection.update");
+      this.sock.ev.removeAllListeners("messages.update");
+      this.sock.ev.removeAllListeners("creds.update");
+    } catch (err) {
+      /* ignore */
+    }
+    try {
+      this.sock.end(undefined);
+    } catch (err) {
+      /* ignore */
+    }
+    this.sock = null;
+    this.ready = false;
+  }
+
+  connect() {
+    this.closeSocket(); // never overlap two sockets on the same auth state
+    const makeWASocket = this.mod.default || this.mod.makeWASocket;
+    const sock = makeWASocket({
+      version: this.version,
+      auth: this.state,
+      printQRInTerminal: false,
+      syncFullHistory: false,
+    });
+    this.sock = sock;
+
+    sock.ev.on("creds.update", this.saveCreds);
+    sock.ev.on("connection.update", (update) => this.onConnectionUpdate(update));
+    sock.ev.on("messages.update", (updates) => {
+      for (const u of updates) {
+        const id = u.key?.id;
+        const st = u.update?.status;
+        if (id && typeof st === "number") {
+          this.acks.set(id, mapBaileysAck(st));
+        }
+      }
+    });
+  }
+
+  onConnectionUpdate(update) {
+    const { connection, lastDisconnect, qr } = update;
+    if (qr) {
+      this.qrShown = true;
+      log("Baileys", "Scan this QR code with WhatsApp > Linked devices:");
+      qrcode.generate(qr, { small: true }, (out) => console.error(out));
+    }
+    if (connection === "open") {
+      this.ready = true;
+      this.loggedOut = false;
+      this.warning = "";
+      log("Baileys", "connected; ready to send");
+      return;
+    }
+    if (connection !== "close") return;
+
+    this.ready = false;
+    const code = lastDisconnect?.error?.output?.statusCode;
+    const reason = lastDisconnect?.error?.message || "connection closed";
+
+    if (code === RESTART_REQUIRED) {
+      // Normal right after pairing: reconnect with the SAME saved auth state.
+      // Never print another QR here.
+      log("Baileys", "restart required (515) after pairing; reconnecting with saved auth");
+      setTimeout(() => this.connect(), 1000);
+      return;
+    }
+    const DisconnectReason = this.mod?.DisconnectReason || {};
+    if (code === DisconnectReason.loggedOut) {
+      this.loggedOut = true;
+      this.warning = "WhatsApp session logged out - delete wa_bridge/baileys_auth and scan again";
+      log("Baileys", this.warning);
+      return;
+    }
+    log("Baileys", `connection closed (code ${code}): ${reason}; reconnecting`);
+    setTimeout(() => this.connect(), 3000);
+  }
+
+  async waitReady(timeoutMs = READY_TIMEOUT_MS) {
     const start = Date.now();
     while (!this.ready && !this.loggedOut && Date.now() - start < timeoutMs) {
       await new Promise((r) => setTimeout(r, 250));
@@ -134,28 +200,38 @@ class BaileysEngine {
 
   async send(phone, text) {
     if (this.loggedOut) return { ok: false, error: "logged_out", warning: this.warning };
-    if (!this.ready) await this.waitReady(15000);
-    if (!this.ready) return { ok: false, error: "not_connected" };
+    if (!this.ready) await this.waitReady(READY_TIMEOUT_MS);
+    if (!this.ready) {
+      return { ok: false, error: this.qrShown
+        ? "not_connected: still waiting for the QR scan"
+        : "not_connected: Baileys socket is not open" };
+    }
 
-    const digits = toDigits(phone);
-    const jid = `${digits}@s.whatsapp.net`;
-    const [check] = await this.sock.onWhatsApp(jid);
-    if (!check || !check.exists) {
-      return { ok: false, error: "not_on_whatsapp" };
+    try {
+      const digits = toDigits(phone);
+      const jid = `${digits}@s.whatsapp.net`;
+      const [check] = await this.sock.onWhatsApp(jid);
+      if (!check || !check.exists) {
+        return { ok: false, error: "not_on_whatsapp" };
+      }
+      const sent = await this.sock.sendMessage(check.jid, { text });
+      const msgId = sent?.key?.id || "";
+      if (msgId && !this.acks.has(msgId)) {
+        this.acks.set(msgId, "sent");
+      }
+      // Give the server ack a moment; a missing ack is not a send failure.
+      await new Promise((r) => setTimeout(r, 1500));
+      return {
+        ok: true,
+        engine: "baileys",
+        message_id: msgId,
+        tick_state: this.acks.get(msgId) || "sent",
+      };
+    } catch (err) {
+      const text = err?.message || String(err);
+      log("Baileys", `send failed for ${toDigits(phone)}:`, text);
+      return { ok: false, error: text };
     }
-    const sent = await this.sock.sendMessage(check.jid, { text });
-    const msgId = sent?.key?.id || "";
-    if (msgId && !this.acks.has(msgId)) {
-      this.acks.set(msgId, "sent");
-    }
-    // Wait briefly for server/delivery ack
-    await new Promise((r) => setTimeout(r, 1500));
-    return {
-      ok: true,
-      engine: "baileys",
-      message_id: msgId,
-      tick_state: this.acks.get(msgId) || "sent",
-    };
   }
 
   getAck(messageId) {
@@ -186,7 +262,7 @@ class WwebjsEngine {
     });
 
     this.client.on("qr", (qr) => {
-      console.error("[wwebjs] Scan QR code to log in:");
+      log("wwebjs", "Scan this QR code with WhatsApp > Linked devices:");
       qrcode.generate(qr, { small: true }, (out) => console.error(out));
     });
 
@@ -199,6 +275,7 @@ class WwebjsEngine {
       this.ready = false;
       this.loggedOut = true;
       this.warning = String(reason || "disconnected");
+      log("wwebjs", "disconnected:", this.warning);
     });
 
     this.client.on("message_ack", (msg, ack) => {
@@ -210,7 +287,7 @@ class WwebjsEngine {
     await this.client.initialize();
   }
 
-  async waitReady(timeoutMs = 45000) {
+  async waitReady(timeoutMs = READY_TIMEOUT_MS) {
     const start = Date.now();
     while (!this.ready && !this.loggedOut && Date.now() - start < timeoutMs) {
       await new Promise((r) => setTimeout(r, 300));
@@ -220,23 +297,29 @@ class WwebjsEngine {
 
   async send(phone, text) {
     if (this.loggedOut) return { ok: false, error: "logged_out", warning: this.warning };
-    if (!this.ready) await this.waitReady(20000);
+    if (!this.ready) await this.waitReady(READY_TIMEOUT_MS);
     if (!this.ready) return { ok: false, error: "not_connected" };
 
-    const digits = toDigits(phone);
-    const numId = await this.client.getNumberId(digits);
-    if (!numId) {
-      return { ok: false, error: "not_on_whatsapp" };
+    try {
+      const digits = toDigits(phone);
+      const numId = await this.client.getNumberId(digits);
+      if (!numId) {
+        return { ok: false, error: "not_on_whatsapp" };
+      }
+      const msg = await this.client.sendMessage(numId._serialized, text);
+      const msgId = msg?.id?._serialized || "";
+      await new Promise((r) => setTimeout(r, 1500));
+      return {
+        ok: true,
+        engine: "wwebjs",
+        message_id: msgId,
+        tick_state: this.acks.get(msgId) || mapWwebjsAck(msg?.ack ?? 1),
+      };
+    } catch (err) {
+      const text = err?.message || String(err);
+      log("wwebjs", "send failed:", text);
+      return { ok: false, error: text };
     }
-    const msg = await this.client.sendMessage(numId._serialized, text);
-    const msgId = msg?.id?._serialized || "";
-    await new Promise((r) => setTimeout(r, 1500));
-    return {
-      ok: true,
-      engine: "wwebjs",
-      message_id: msgId,
-      tick_state: this.acks.get(msgId) || mapWwebjsAck(msg?.ack ?? 1),
-    };
   }
 
   async screenshot(phone, outPath) {
@@ -264,15 +347,17 @@ async function main() {
   const baileys = mode === "baileys" || mode === "auto"
     ? new BaileysEngine(path.join(__dirname, "baileys_auth"))
     : null;
-  const wwebjs = mode === "wwebjs" || mode === "auto"
+  // Puppeteer is deliberately NOT started in "auto" mode: it would ask for a
+  // second QR while a Baileys send is in flight.
+  const wwebjs = mode === "wwebjs"
     ? new WwebjsEngine(path.join(__dirname, ".wwebjs_auth"))
     : null;
 
   if (baileys) {
-    baileys.start().catch((e) => console.error("[Baileys init error]", e));
+    baileys.start().catch((e) => log("Baileys init error", e.message || e));
   }
-  if (wwebjs && mode === "wwebjs") {
-    wwebjs.start().catch((e) => console.error("[wwebjs init error]", e));
+  if (wwebjs) {
+    wwebjs.start().catch((e) => log("wwebjs init error", e.message || e));
   }
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -302,6 +387,7 @@ async function main() {
           mode,
           baileys_ready: Boolean(baileys?.ready),
           baileys_logged_out: Boolean(baileys?.loggedOut),
+          baileys_qr_shown: Boolean(baileys?.qrShown),
           wwebjs_ready: Boolean(wwebjs?.ready),
           wwebjs_logged_out: Boolean(wwebjs?.loggedOut),
         };
@@ -311,28 +397,27 @@ async function main() {
         } else if (wwebjs) {
           res = { id, ...(await wwebjs.send(req.phone, req.text)) };
         }
-      } else if (cmd === "screenshot") {
-        if (wwebjs) {
-          if (!wwebjs.ready && !wwebjs.client) {
-            await wwebjs.start();
-          }
-          res = { id, ...(await wwebjs.screenshot(req.phone, req.out_path)) };
-        } else {
-          res = { id, ok: false, error: "wwebjs_disabled" };
-        }
       } else if (cmd === "proof") {
         const tick = baileys && req.message_id ? baileys.getAck(req.message_id) : "unknown";
-        res = { id, ok: true, tick_state: tick };
+        res = { id, ok: true, tick_state: tick, proof: "none" };
         if (req.out_path && wwebjs) {
-          if (!wwebjs.ready && !wwebjs.client) {
-            await wwebjs.start();
+          const shot = await withTimeout(
+            wwebjs.screenshot(req.phone, req.out_path),
+            PROOF_TIMEOUT_MS,
+            { ok: false, error: "screenshot_timeout" }
+          );
+          if (shot.ok) {
+            res = { ...res, proof: shot.screenshot_path, screenshot_path: shot.screenshot_path };
+          } else {
+            // Never fatal: a missing screenshot is not a failed message.
+            log("Messenger", `screenshot skipped (non-fatal): ${shot.error}`);
           }
-          const ss = await wwebjs.screenshot(req.phone, req.out_path);
-          res = { ...res, ...ss };
         }
       }
     } catch (err) {
-      res = { id, ok: false, error: String(err?.message || err) };
+      const text = err?.message || String(err);
+      log("Messenger", `command ${cmd} failed:`, text);
+      res = { id, ok: false, error: text };
     }
 
     process.stdout.write(JSON.stringify(res) + "\n");
@@ -340,6 +425,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err);
+  log("Messenger", "bridge crashed:", err?.message || err);
   process.exit(1);
 });

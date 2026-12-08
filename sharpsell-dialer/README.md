@@ -1,8 +1,11 @@
 # SharpSell pending-training dialer
 
-Calls CREs with pending SharpSell training modules, one at a time, through an
-Android phone connected to a Windows laptop over USB. When a call is
-**confirmed** answered, your AI voice setup is started to take over.
+Calls CREs with pending SharpSell training modules, one at a time, from a
+Windows laptop. **Everything runs on the laptop:** voice calls go through the
+WhatsApp Desktop app (a linked device) and follow-up messages through the
+Baileys bridge in `wa_bridge/`. **No phone, no USB, no ADB, no emulator.**
+When a call is **confirmed** answered, your AI voice setup is started to take
+over.
 
 **Default is dry-run. Dry-run writes separate simulation files
 (`*.dryrun.json` / `*.dryrun.log`) and never touches the phone or the live
@@ -32,7 +35,8 @@ reviewed.**
 
 Does:
 - Loads the pending list from a CSV you export (no staff data is bundled).
-- Dials one person at a time via your SIM using ADB (free, local, no service).
+- Dials one person at a time through WhatsApp Desktop on this laptop (free,
+  local, no service, no phone attached).
 - Confirms pickup only when the phone's telecom dump shows exactly one live
   call, ACTIVE, and that call record's own number matches the number dialed -
   then starts your AI handoff command.
@@ -48,9 +52,9 @@ Does not (integration gates - open items before going live):
    (`voice_bridge.py`, see below), but it only speaks - it cannot listen. A
    two-way conversation is still undecided; until then use `--transport
    manual` to test the flow with you dialing.
-2. **Answer detection is verified against Android's documented telecom call
-   states and captured text fixtures only - NOT against real hardware.** Do
-   the "First live check" below once before trusting it with the real list.
+2. **Answer detection is verified against captured WhatsApp Desktop UI
+   fixtures only - NOT against a real call.** Do the "First live check" below
+   once before trusting it with the real list.
 3. **Completion tracking is manual.** There is no verified SharpSell API.
    When someone finishes their modules, run `mark-completed` (or
    `sync-completed` with a CSV from your report) so they are never called again.
@@ -83,20 +87,24 @@ Does not (integration gates - open items before going live):
 ## Setup (Windows)
 
 1. Install Python 3.10+ (python.org) and confirm `python --version` works.
-2. Install Google's platform-tools (adb):
-   download "SDK Platform-Tools for Windows", unzip, and either add the folder
-   to PATH or pass its full path with `--adb-path C:\platform-tools\adb.exe`.
-3. On the phone: Settings > About phone > tap Build number 7 times to enable
-   Developer options, then Developer options > USB debugging = on.
-4. Connect the phone by USB, unlock it, then run:
+2. Install WhatsApp Desktop for Windows from whatsapp.com/download and link it
+   to your number once (Linked devices). Keep the window open - it places the
+   voice calls. Scanning the link QR is the only thing the phone does; it is
+   never connected to the laptop.
+3. Install Node.js 18+ and the bridge dependencies:
+   `cd wa_bridge` then `npm install`.
+4. Confirm the laptop is ready (never dials):
 
    ```
-   python dialer.py check
+   python dialer.py check --transport whatsapp
    ```
 
-   Tap "Allow USB debugging" on the phone if asked. `check` never dials; it
-   also prints the phone's current call state so you can confirm state
-   reading works on your device.
+   It reports `WhatsApp Desktop ready` and the current call state.
+
+Audio for the AI voice stays on the laptop: VB-Cable and Voicemeeter (both
+free) route the reminder in and out. `python setup_audio.py --list-devices`
+shows which laptop devices are used and marks Bluetooth phone headsets as
+ignored.
 
 ## Prepare the list and allowlist
 
@@ -127,10 +135,11 @@ First live check (do once, before the real list):
 
 1. Allowlist and CSV contain ONLY your own second number.
 2. `python dialer.py run --list selftest.csv --live --allowlist allowlist.txt`
-3. Answer (then decline, on a second run) the call on that phone.
+3. Answer the call (then decline, on a second run) on the phone that receives
+   it - that phone only rings; it is never connected to the laptop.
 4. Confirm the log shows the right outcome (`answered` vs `no answer`) and
    the handoff fired only on answer. If not, answer detection needs work on
-   this phone - stop before calling staff.
+   this laptop - stop before calling staff.
 
 Go live with the AI bridge:
 
@@ -158,10 +167,16 @@ While the AI route is undecided, drive it by hand:
 python dialer.py run --list pending.csv --live --transport manual
 ```
 
-Useful options: `--answer-timeout 45` (seconds to wait for pickup),
-`--max-attempts 2` and `--cooldown-minutes 60` (redial no-answers later the
-same day), `--max-call-seconds 600` (hangup cap after confirmed pickup;
-`0` = unlimited), `--between-calls 30`.
+Useful options: `--answer-timeout 40` (a full ring is always waited out),
+`--max-attempts 2` (or `0` = unlimited rounds, with a safety cap of 5 rounds
+per number), `--max-call-seconds 600` (hangup cap after confirmed pickup;
+`0` = unlimited), `--between-calls 30`. There is no calling window unless you
+pass `--window` explicitly - it is off by default.
+
+After every round the dialer verifies the sheet: it logs `X of Y done, Z left`
+and starts another round for the numbers that still have no final outcome,
+so a run never just stops after two or three calls. Kill it mid-run and start
+it again: numbers already final today are skipped.
 
 Track completion so nobody gets re-called:
 
@@ -247,7 +262,23 @@ the first live check above.
 
 ## Post-Call WhatsApp Messenger (`messenger.py` + `wa_bridge/`)
 
-After `dialer.py` finishes (with 40s ring wait, verification re-dial loop, and 10s between-calls idle), `messenger.py` runs automatically for numbers that did not pick up (`no_answer` / `not_connected` / `failed`), using `message.txt` (`{name}`, `{module}`). Pass `--no-messenger` to skip it, or run `python messenger.py --dry-run` standalone.
+`run_all.bat` is the one entry point for a full round: it starts the Baileys
+bridge and waits until it is ready, runs the dialer with its verification loop
+(the Excel sheet is updated after every call), then starts the messenger by
+itself - no pasted commands. `run_sheet.bat` still runs the dialer alone.
+
+After `dialer.py` finishes (40s ring wait, verification rounds, 10s
+between-calls idle), `messenger.py` messages the people who did not pick up,
+declined, or never acknowledged (`no_answer` / `not_connected` / `failed` /
+`interrupted` / `handoff_unconfirmed`), using `message.txt` plus the variants in
+`messenger_config.json` (`{name}`, `{module}`). Pass `--no-messenger` to skip
+it, or run `python messenger.py --dry-run` standalone.
+
+When messages went out, a second verifier (`proof_verifier.py`) checks each
+chat in WhatsApp Desktop, saves one screenshot per person into
+`message_proofs/<date>/`, writes `verified` / `missing` to the sheet's
+`Message Verified` column, and re-sends only the missing ones (3 tries max). A
+screenshot failure never marks a sent message as failed.
 
 ### Windows Setup (Node.js + Python)
 ```powershell
@@ -263,7 +294,8 @@ npm.cmd install
 2. **`whatsapp-web.js`** drives WhatsApp Web via Puppeteer, which is heavier but can capture real chat screenshots (`message_proofs/`).
 3. `wa_bridge/bridge.js` uses **Baileys** as the primary engine for speed & delivery acks, and **`whatsapp-web.js`** for real chat proof screenshots.
 4. Your existing `whatsapp_transport.py` remains the last fallback.
-5. **Ban risk**: Unofficial WhatsApp automation can get your number banned—`messenger.py` adds an 8–20s random delay, a 150/day cap, messages only non-pickups from the current run, and stops on any warning/logout.
+5. **Ban risk**: Unofficial WhatsApp automation can get your number banned. `messenger.py` picks one of 3 wording variants at random, keeps a random **20–60s** gap between people (never shortened for speed), enforces a **40/day cap** per sending number (`messenger_config.json`), messages only non-pickups from the current run, and stops all sending for the day on any block / rate-limit / logout signal.
+6. **Use a dedicated WhatsApp number, not your personal one**, and only message people who expect it (the CREs on your own team).
 
 See [docs/freepbx-evaluation.md](docs/freepbx-evaluation.md) for why `PJL-Telecom/freepbx-simple-dialer` was not integrated.
 
