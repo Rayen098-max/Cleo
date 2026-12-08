@@ -1,0 +1,48 @@
+# Default configuration for sharpsell_messenger_gui (overridden by config.local.yaml)
+dry_run: true
+
+limits:
+  max_per_round: 25
+  max_per_cre_per_day: 4
+  min_hours_between: 3.0
+  min_gap_seconds: 1.0
+  max_gap_seconds: 2.0
+  stop_after_consecutive_skips: 3
+  screenshot_retention_days: 30
+
+window:
+  days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  start: "09:30"
+  end: "20:00"
+
+message:
+  template: "Hi {name}, this is Rayen from The Sleep Company. Your SharpSell modules are still pending: {modules}. Please complete them today. Reply OK if you have seen this. Thank you."
+  max_modules_listed: 5
+
+whatsapp:
+  window_titles: ["WhatsApp", "WhatsApp Beta"]
+  shortcuts:
+    close_chat: ["esc"]
+    focus_search: ["ctrl", "f"]
+    paste: ["ctrl", "v"]
+    select_all: ["ctrl", "a"]
+    delete: ["delete"]
+    send: ["enter"]
+  kill_hotkey: "ctrl+alt+q"
+  step_timeout_seconds: 10.0
+  open_chat_wait_seconds: 1.2
+  post_send_wait_seconds: 1.0
+  regions:
+    # Calibrated for 1920x1080 100% scaling (override via calibrate -> config.local.yaml)
+    search_click_xy: [160, 115]
+    header: [545, 48, 950, 82]
+    compose_box: [500, 965, 1750, 1045]
+    compose_click_xy: [900, 1010]
+    last_bubble: [900, 760, 1880, 950]
+    last_tick: [1760, 860, 1880, 950]
+
+paths:
+  db_file: "messenger.db"
+  skip_list_csv: "skip_list.csv"
+  logs_dir: "logs"
+  ticks_dir: "assets/ticks"

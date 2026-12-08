@@ -32,3 +32,11 @@ sharpsell-dialer/model.zip
 sharpsell-dialer/.freebuff/
 sharpsell-dialer/_finaltest/
 sharpsell-dialer/_vbtmp_noack/
+
+# sharpsell_messenger_gui runtime & PII artifacts
+sharpsell-dialer/sharpsell_messenger_gui/messenger.db
+sharpsell-dialer/sharpsell_messenger_gui/logs/
+sharpsell-dialer/sharpsell_messenger_gui/assets/
+sharpsell-dialer/sharpsell_messenger_gui/config.local.yaml
+sharpsell-dialer/sharpsell_messenger_gui/skip_list.csv
+sharpsell-dialer/sharpsell_messenger_gui/STOP
