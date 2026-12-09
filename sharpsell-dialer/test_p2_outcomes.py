@@ -139,7 +139,8 @@ def test_state_store_reached_outcomes_and_technical_failure(tmp_path):
         assert not store.eligible(p, max_attempts=5)
 
     tech_p = dialer.Person("Tech", "+919876543299", "Store")
-    store.record_attempt(tech_p, dialer.STATUS_TECHNICAL_FAILURE)
+    # A technical failure before the dial started is not a placed call.
+    store.record_attempt(tech_p, dialer.STATUS_TECHNICAL_FAILURE, placed=False)
     assert store.attempts_today(tech_p) == 0
     assert store.eligible(tech_p, max_attempts=1)
 

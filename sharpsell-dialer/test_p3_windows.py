@@ -55,8 +55,9 @@ def test_per_window_eligibility_and_next_day_fresh(tmp_path):
     assert not store.eligible(p1, max_attempts=2, window="morning")
     assert not store.eligible(p2, max_attempts=2, window="morning")
 
-    # Evening window same day: p1 IS eligible (retry), p2 is NOT (already reached today)
-    assert store.eligible(p1, max_attempts=2, window="evening")
+    # Evening window same day: neither is eligible. One dial per number per
+    # day, answered or not.
+    assert not store.eligible(p1, max_attempts=2, window="evening")
     assert not store.eligible(p2, max_attempts=2, window="evening")
 
     # Next day morning: both fresh and eligible again

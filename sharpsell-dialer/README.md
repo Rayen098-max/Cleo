@@ -24,7 +24,7 @@ reviewed.**
   Treated like a reached call for the day - but it is NOT proof anyone
   heard anything.
 - `handoff_failed` means the bridge failed to start or never acknowledged.
-  Counts as an attempt; retryable within the daily cap.
+  The call was placed, so the number is not dialled again the same day.
 - None of the handoff statuses is training completion. `completed` means you
   confirmed the training is done (via `mark-completed` or `sync-completed`).
   Completed people are never called again unless you `reset` them.
@@ -42,8 +42,10 @@ Does:
   then starts your AI handoff command.
 - Logs every attempt to `calls.log` and remembers outcomes in
   `dialer_state.json`.
-- Skips people already reached today, completed, or over the attempt limit.
-- Retries no-answers after a cooldown, up to a daily attempt cap.
+- Skips people already dialled today, completed, or over the attempt limit.
+- Dials each number at most once per day. A placed call is never repeated,
+  whatever the outcome (answered, no answer, rejected, busy, dropped).
+  Only a dial that never started (crash / call-button error) is retried, once.
 
 Does not (integration gates - open items before going live):
 1. **AI voice / audio on the call.** The dialer places the call and fires
@@ -168,15 +170,27 @@ python dialer.py run --list pending.csv --live --transport manual
 ```
 
 Useful options: `--answer-timeout 40` (a full ring is always waited out),
-`--max-attempts 2` (or `0` = unlimited rounds, with a safety cap of 5 rounds
-per number), `--max-call-seconds 600` (hangup cap after confirmed pickup;
-`0` = unlimited), `--between-calls 30`. There is no calling window unless you
-pass `--window` explicitly - it is off by default.
+`--max-call-seconds 600` (hangup cap after confirmed pickup; `0` = unlimited),
+`--between-calls 30`. There is no calling window unless you pass `--window`
+explicitly - it is off by default.
 
-After every round the dialer verifies the sheet: it logs `X of Y done, Z left`
-and starts another round for the numbers that still have no final outcome,
-so a run never just stops after two or three calls. Kill it mid-run and start
-it again: numbers already final today are skipped.
+Verification asks one question only: **was the dial placed?** It writes
+`Call Placed = Yes` with the time, and logs `X of Y calls placed, Z not
+placed`. The outcome (answered / no answer / rejected / dropped) is written as
+information and never causes a second call. A number is dialled at most once
+per day, across restarts and across the morning and evening runs. The only
+retry is for a dial that never started, and that retry happens once.
+
+`Call Placed` is saved to `dialer_state.json` the moment the dial starts, not
+when the call ends. A crash or a laptop sleep during ringing therefore cannot
+dial the same number again. An answered call that is then dropped is still
+placed, so it is never re-called. A dial that started and then hit a phone or
+ADB error is also placed, not failed.
+
+Every phone number is cleaned the same way in every loader (CSV, Excel,
+allowlist): spaces, dashes, brackets, `+91` / `91` / `0` are removed and the
+number is stored as `+91XXXXXXXXXX`. One number is one person, so the same CRE
+cannot be dialled twice through two formats.
 
 Track completion so nobody gets re-called:
 
@@ -273,6 +287,10 @@ declined, or never acknowledged (`no_answer` / `not_connected` / `failed` /
 `interrupted` / `handoff_unconfirmed`), using `message.txt` plus the variants in
 `messenger_config.json` (`{name}`, `{module}`). Pass `--no-messenger` to skip
 it, or run `python messenger.py --dry-run` standalone.
+
+The messenger skips anyone marked `acknowledged` / `handed_off` (and anyone
+marked completed). It also skips a number that already got a message today, and
+a number that appears twice in the list, so one person never gets two messages.
 
 When messages went out, a second verifier (`proof_verifier.py`) checks each
 chat in WhatsApp Desktop, saves one screenshot per person into

@@ -86,6 +86,10 @@ class ADBTransport(Transport):
         return devices[0].split()[0]
 
     def dial(self, phone: str) -> None:
+        # The dial command is sent to the phone here. If ADB returns an error
+        # after the tap, the call was still placed, so note it first: a placed
+        # call is never re-dialled the same day.
+        self._note_dial_started(phone)
         self._adb("shell", "am", "start", "-a", "android.intent.action.CALL",
                   "-d", f"tel:{phone}")
         self._dialed = phone

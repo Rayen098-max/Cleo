@@ -37,16 +37,17 @@ DEFAULT_GAP_SECONDS = (20.0, 60.0)
 SEND_TIMEOUT = 45.0
 READY_TIMEOUT = 60.0
 
-# Only people who did not pick up, declined/were unreachable, or dropped the
-# call before acknowledging. Someone whose call was answered and acknowledged
-# is never messaged.
-NON_PICKUP_STATUSES = {
-    dialer.STATUS_NO_ANSWER,
-    dialer.STATUS_NOT_CONNECTED,
-    dialer.STATUS_FAILED,
-    dialer.STATUS_HANDOFF_FAILED,
-    dialer.STATUS_INTERRUPTED,
+# Statuses that count as acknowledged. Everyone else with pending training
+# gets the follow-up message, including people whose call was never placed.
+ACKNOWLEDGED_STATUSES = {
+    dialer.STATUS_ACKNOWLEDGED,
+    dialer.STATUS_HANDED_OFF,
 }
+
+
+def needs_message(status: str) -> bool:
+    """True when the CRE did not acknowledge, so a message is due."""
+    return status not in ACKNOWLEDGED_STATUSES and status != dialer.STATUS_COMPLETED
 
 BUILTIN_VARIANTS = (
     "Hi {name}, this is Rayen from The Sleep Company. We tried calling you about "
@@ -178,11 +179,23 @@ class MessengerState:
         self.data["history"].append({
             "ts": dt.isoformat(timespec="seconds"),
             "phone": dialer.mask_phone(phone),
+            "key": dialer.phone_digits(phone),
             "status": status,
             "tick_state": tick_state,
             "proof_path": proof_path,
         })
         self.save()
+
+    def messaged_today(self, phone: str) -> bool:
+        """True when a message was already sent to this number today."""
+        key = dialer.phone_digits(phone)
+        today = self._now().date().isoformat()
+        for entry in self.data.get("history", []):
+            if (str(entry.get("ts", "")).startswith(today)
+                    and entry.get("key") == key
+                    and entry.get("status") == "sent"):
+                return True
+        return False
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,7 +387,18 @@ def run_after_dialer(
     proofs_root.mkdir(parents=True, exist_ok=True)
     mstate = MessengerState(state_path or DEFAULT_MESSENGER_STATE, now_fn=now_fn)
 
-    targets = [p for p in people if store.status(p) in NON_PICKUP_STATUSES]
+    targets: list[dialer.Person] = []
+    seen_keys: set[str] = set()
+    for p in people:
+        key = dialer.phone_digits(p.phone)
+        if not needs_message(store.status(p)):
+            continue  # acknowledged or training completed: no message
+        if key in seen_keys:
+            continue  # same person twice in the list
+        if mstate.messaged_today(p.phone):
+            continue  # already messaged today: never twice
+        seen_keys.add(key)
+        targets.append(p)
     if not targets:
         printer("[Messenger] No non-pickup numbers to message.")
         return {"total": 0, "sent": 0, "not_sent": 0, "dry_run": 0, "verified": 0, "missing": 0}
@@ -412,6 +436,8 @@ def run_after_dialer(
             if is_retry:
                 printer(f"[Messenger] Retrying {len(pass_list)} unsent number(s)...")
             for idx, p in enumerate(pass_list):
+                if mstate.messaged_today(p.phone):
+                    continue  # never message the same person twice
                 if mstate.today_count() >= cap:
                     printer(f"[Messenger] Daily cap ({cap}) reached; stopping. "
                             f"Nothing more will send today.")
@@ -446,14 +472,13 @@ def run_after_dialer(
                             _write_excel_message_status(excel_path, p.phone, "sent", saved_ss)
                         printer(f"[Messenger] {masked} -> sent (tick={tick})")
                     else:
-                        if not is_retry:
-                            unsent.append(p)
-                        else:
-                            counts["not_sent"] += 1
-                            mstate.record(p.phone, "not_sent", tick_state=tick, proof_path=saved_ss)
-                            if excel_path:
-                                _write_excel_message_status(excel_path, p.phone, "not_sent", saved_ss)
-                            printer(f"[Messenger] {masked} -> not_sent (tick={tick})")
+                        # The tick is unknown: the message may have arrived.
+                        # Never send a second copy; record it as not confirmed.
+                        counts["not_sent"] += 1
+                        mstate.record(p.phone, "not_sent", tick_state=tick, proof_path=saved_ss)
+                        if excel_path:
+                            _write_excel_message_status(excel_path, p.phone, "not_sent", saved_ss)
+                        printer(f"[Messenger] {masked} -> not_sent (tick={tick})")
                 else:
                     err = res.get("error") or "unknown_error"
                     printer(f"[Messenger] {masked} -> not_sent ({err})")

@@ -214,24 +214,21 @@ def test_dialer_state_store_acknowledged_eligibility(tmp_path):
     assert store.status(person) == dialer.STATUS_ACKNOWLEDGED
     assert store.eligible(person, max_attempts=2) is False
 
-    # Reset allows calling again
+    # Reset clears the status, but the call was already placed today, so the
+    # number is NOT dialled again until tomorrow.
     store.reset_person(person.phone)
     assert store.status(person) == dialer.STATUS_PENDING
-    # But because 1 attempt was already logged today and max_attempts=2, still has 1 attempt left
-    assert store.eligible(person, max_attempts=2) is True
+    assert store.eligible(person, max_attempts=2) is False
 
 
 def test_dialer_state_store_interrupted_eligibility(tmp_path):
     store = dialer.StateStore(tmp_path / "state.json")
     person = dialer.Person("Deepak", "+919876543211", "Store B", "Mod 2")
 
-    # Interrupted counts as attempt but remains eligible if under max_attempts
+    # The dial was placed. An interrupted call is not retried the same day.
     store.record_attempt(person, dialer.STATUS_INTERRUPTED)
     assert store.status(person) == dialer.STATUS_INTERRUPTED
-    assert store.eligible(person, max_attempts=2) is True
-
-    # If max_attempts reached, no longer eligible
-    store.record_attempt(person, dialer.STATUS_INTERRUPTED)
+    assert store.placed_today(person) is True
     assert store.eligible(person, max_attempts=2) is False
 
 

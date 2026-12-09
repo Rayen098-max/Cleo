@@ -20,10 +20,11 @@ def _digits(phone: str) -> str:
 
 
 def _normalize_indian(raw: Any) -> str:
-    d = _digits(str(raw or ""))
-    if len(d) != 10 or d[0] not in "6789":
-        raise ValueError(f"invalid Indian mobile number in Excel: {raw!r}")
-    return "+91" + d
+    """Use the same cleaning rules as the dialer (one number, one key)."""
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    from dialer import normalize_phone  # lazy: dialer imports this module too
+    return normalize_phone(str(raw or ""))
 
 
 def _header_map(ws: Any) -> dict[str, int]:
@@ -171,9 +172,12 @@ def update_excel_result(
     attempt_window: str | None = None,
     attempts_today: int | None = None,
     failure_reason: str | None = None,
+    call_placed: str | None = None,
+    call_placed_at: str | None = None,
 ) -> bool:
     """Write Call Timestamp, Call Response, Call Outcome, Reminded, metrics,
-    Call Transcript, and Failure Reason to the matching Excel row."""
+    Call Transcript, Failure Reason, and the hard Call Placed signal to the
+    matching Excel row."""
     import openpyxl
     from openpyxl.styles import Alignment
     from openpyxl.utils import get_column_letter
@@ -210,6 +214,8 @@ def update_excel_result(
     col_win = _ensure_col("Attempt Window")
     col_att = _ensure_col("Attempts Today")
     col_fail = _ensure_col("Failure Reason")
+    col_placed = _ensure_col("Call Placed")
+    col_placed_at = _ensure_col("Call Placed At")
 
     target_digits = _digits(phone)
     ts_str = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -236,6 +242,10 @@ def update_excel_result(
                 ws.cell(row=r_idx, column=col_win, value=attempt_window)
             if attempts_today is not None:
                 ws.cell(row=r_idx, column=col_att, value=attempts_today)
+            if call_placed is not None:
+                ws.cell(row=r_idx, column=col_placed, value=call_placed)
+            if call_placed_at is not None:
+                ws.cell(row=r_idx, column=col_placed_at, value=call_placed_at)
             if transcript is not None:
                 cell = ws.cell(row=r_idx, column=col_transcript, value=transcript)
                 cell.alignment = Alignment(wrap_text=True, vertical="top")

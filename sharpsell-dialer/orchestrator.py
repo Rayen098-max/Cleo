@@ -3,7 +3,7 @@
 
   1. start the Baileys bridge and wait until it is ready,
   2. run the dialer (which verifies after every round and keeps going until
-     every number has a final outcome),
+     one placed call per number),
   3. update the Excel sheet (the dialer does this after each call),
   4. run the messenger for people who did not pick up / decline / acknowledge,
      without any pasted commands.
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                   "the QR code once; each send waits up to 60s for it")
 
     try:
-        print("[run_all] 1/2 dialing (verification loop until every number is final)")
+        print("[run_all] 1/2 dialing (one placed call per number, no repeat calls)")
         rc = dialer.main(["run", *dial_args, "--no-messenger"])
         if rc != 0:
             print(f"[run_all] dialer exited with {rc}; not messaging.")
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             print("[run_all] messenger skipped by --skip-messenger")
             return 0
 
-        print("[run_all] 2/2 messaging the people who did not pick up")
+        print("[run_all] 2/2 messaging the people who did not acknowledge")
         people = _load_people(mopts.excel, mopts.list)
         state_path = mopts.state if live else dialer._dryrun_path(mopts.state)
         store = dialer.StateStore(state_path)

@@ -604,16 +604,19 @@ def test_busy_line_at_start_aborts_before_any_dial(tmp_path):
     assert transport.dialed == []
 
 
-def test_campaign_retries_no_answer_up_to_limit(tmp_path):
+def test_campaign_calls_no_answer_once_per_day(tmp_path):
     people = [Person("Asha", "+919876543210", "X")]
     store = StateStore(tmp_path / "s.json")
     logger = CallLogger(tmp_path / "calls.log", echo=False)
     transport = ScriptedTransport([[CALL_DIALING, CALL_IDLE],
                                    [CALL_DIALING, CALL_IDLE]])
     run_campaign(people, transport, store, make_opts(), logger, sleep=NO_SLEEP)
-    assert transport.dialed == ["+919876543210", "+919876543210"]
-    assert store.attempts_today(people[0]) == 2
-    # A second run the same day must not dial again.
+    # The dial was placed, so the unanswered call is NOT retried.
+    assert transport.dialed == ["+919876543210"]
+    assert store.attempts_today(people[0]) == 1
+    assert store.status(people[0]) == STATUS_NO_ANSWER
+    assert store.placed_today(people[0])
+    # A second run the same day (evening) must not dial again.
     transport2 = ScriptedTransport([[CALL_DIALING, CALL_IDLE]])
     run_campaign(people, transport2, StateStore(tmp_path / "s.json"),
                  make_opts(), logger, sleep=NO_SLEEP)

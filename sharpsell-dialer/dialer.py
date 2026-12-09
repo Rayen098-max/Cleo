@@ -39,8 +39,12 @@ Status semantics (precise):
   * handed_off is NOT training completion. Completion is recorded only via
     mark-completed / sync-completed and blocks calling permanently (until
     reset).
-  * reset returns a number to pending but keeps its attempt history, so
-    daily caps still apply.
+  * A number is dialled at most once per day. The call is "placed" as soon
+    as the dial starts; the outcome (answered / no answer / rejected / busy /
+    dropped) is information only and never causes another call. Only a dial
+    that never started is retried, once.
+  * reset returns a number to pending but keeps its attempt history, so the
+    one-call-per-day rule still applies.
 
 Deliberate limits (integration gates, see README.md):
   * The dialer does NOT speak or listen on the call. Audio/AI is external.
@@ -68,6 +72,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 APP_NAME = "sharpsell-dialer"
 DEFAULT_STATE = "dialer_state.json"
@@ -105,32 +110,15 @@ REACHED_STATUSES = (
     STATUS_ISSUE_REPORTED,
 )
 
-# A "final" outcome needs no further dialing: the person was reached, the
-# number is invalid/not on WhatsApp, or the training is already done. A plain
-# no-answer stays retryable (up to the attempt cap), as before.
-FINAL_STATUSES = frozenset(REACHED_STATUSES) | {
-    STATUS_COMPLETED,
-    STATUS_NOT_CONNECTED,
-}
-
-# Safety cap: at most this many dial rounds per number per campaign.
-MAX_ROUNDS_PER_NUMBER = 5
-
-
-def _is_final(status: str) -> bool:
-    return status in FINAL_STATUSES
+# Verification answers ONE question: was the dial PLACED? The outcome
+# (answered, no answer, rejected, busy, dropped) is information only and never
+# triggers a second call. Each number is dialled at most once per day.
 
 
 def _final_today(store: "StateStore", person: Person) -> bool:
-    """True when this person already has a final outcome recorded today, so a
-    restart continues with the numbers still left instead of redoing them."""
-    return _is_final(store.status(person)) and store.attempts_today(person) >= 1
-
-
-def _round_cap(max_attempts: int) -> int:
-    if max_attempts <= 0:
-        return MAX_ROUNDS_PER_NUMBER
-    return min(max_attempts, MAX_ROUNDS_PER_NUMBER)
+    """True when a call was already placed for this person today, so a restart
+    (or the evening run) continues with the numbers still left."""
+    return store.placed_today(person)
 
 # Call states reported by transports.
 CALL_IDLE = "idle"
@@ -421,32 +409,111 @@ class StateStore:
         entries = rec.get("attempts_by_date", {}).get(today, [])
         return any(e.get("window") == window for e in entries)
 
+    def placed_entries_today(self, person: Person) -> list[dict]:
+        rec = self.data["people"].get(person.phone, {})
+        return list(rec.get("placed_by_date", {}).get(self._today(), []))
+
+    def placed_today(self, person: Person) -> bool:
+        """HARD signal: at least one dial for this number started today."""
+        return bool(self.placed_entries_today(person))
+
+    def calls_placed_today(self, person: Person) -> int:
+        return len(self.placed_entries_today(person))
+
+    def first_call_time_today(self, person: Person) -> str | None:
+        entries = self.placed_entries_today(person)
+        return entries[0]["ts"] if entries else None
+
+    def last_placed_at(self, person: Person) -> str | None:
+        rec = self.data["people"].get(person.phone, {})
+        return rec.get("last_call_placed_at")
+
+    def dial_failures_today(self, person: Person) -> int:
+        rec = self.data["people"].get(person.phone, {})
+        return int(rec.get("dial_failures_by_date", {}).get(self._today(), 0))
+
+    def can_dial_today(self, person: Person) -> bool:
+        """One placed call per day. A dial that never started gets one retry."""
+        if self.placed_today(person):
+            return False
+        return self.dial_failures_today(person) <= 1
+
+    def mark_placed(self, person: Person, window: str | None = None) -> None:
+        """Store the hard 'dial started' signal at once and save it.
+
+        This runs the moment the dial starts, before the call rings or ends,
+        so a crash, a sleep or a restart cannot dial the number again today.
+        The final result is added later by ``record_attempt``.
+        """
+        rec = self.entry(person)
+        now_dt = self._now()
+        ts = now_dt.isoformat(timespec="seconds")
+        today = now_dt.date().isoformat()
+        rec.setdefault("placed_by_date", {}).setdefault(today, []).append({
+            "ts": ts,
+            "window": window or "",
+            "result": "dialing",
+        })
+        rec["call_placed"] = True
+        rec["last_call_placed_at"] = ts
+        rec.setdefault("first_call_time", ts)
+        self.save()
+
     def eligible(self, person: Person, max_attempts: int,
                  window: str | None = None) -> bool:
         status = self.status(person)
         if status == STATUS_COMPLETED:
             return False  # training done; permanent until reset
+        if not self.can_dial_today(person):
+            return False  # already dialled today, or the one retry is used
         if max_attempts > 0 and self.attempts_today(person) >= max_attempts:
             return False  # daily cap
-        if status in REACHED_STATUSES and self.attempts_today(person) >= 1:
-            return False  # reached today; a new day re-enables (not completion)
         if max_attempts > 0 and window and self.attempted_in_window(person, window):
             return False  # max 1 call per person per window
         return True
 
     def record_attempt(self, person: Person, result: str,
-                       window: str | None = None) -> None:
+                       window: str | None = None,
+                       placed: bool = True) -> None:
+        """Record one dial.
+
+        ``placed`` is the hard signal from the dial command, not an opinion
+        about the outcome. A placed call is never repeated the same day. A dial
+        that never started is recorded as a failure and may be retried once.
+        """
         rec = self.entry(person)
-        if result != STATUS_TECHNICAL_FAILURE:
-            now_dt = self._now()
-            ts = now_dt.isoformat(timespec="seconds")
-            today = now_dt.date().isoformat()
+        now_dt = self._now()
+        ts = now_dt.isoformat(timespec="seconds")
+        today = now_dt.date().isoformat()
+        if placed:
             rec["attempts"].append(ts)
-            rec.setdefault("attempts_by_date", {}).setdefault(today, []).append({
+            rec["attempts_by_date"].setdefault(today, []).append({
                 "ts": ts,
                 "window": window or "",
                 "status": result,
             })
+            # mark_placed may have written the placed entry when the dial
+            # started. Keep that one (its timestamp is the dial time) and
+            # only add the final result; never add a second placed entry.
+            placed_entries = rec.setdefault("placed_by_date", {}).setdefault(today, [])
+            if placed_entries:
+                placed_entries[-1]["result"] = result
+                if window:
+                    placed_entries[-1]["window"] = window
+            else:
+                placed_entries.append({
+                    "ts": ts,
+                    "window": window or "",
+                    "result": result,
+                })
+            rec["call_placed"] = True
+            rec.setdefault("last_call_placed_at", ts)
+            rec.setdefault("first_call_time", ts)
+            rec["attempts_count"] = int(rec.get("attempts_count", 0)) + 1
+        else:
+            by_fail = rec.setdefault("dial_failures_by_date", {})
+            by_fail[today] = int(by_fail.get(today, 0)) + 1
+            rec["attempts_count"] = int(rec.get("attempts_count", 0)) + 1
         rec["status"] = result
         self.save()
 
@@ -534,6 +601,22 @@ class Transport:
     # ends the wait (simulated transports). The WhatsApp Desktop transport
     # sets this False so a real call always gets the full answer timeout.
     trust_plain_idle = True
+    # Called with the phone the moment a dial starts (before it can return or
+    # raise), so the campaign can save 'placed' to disk at once.
+    on_dial_started: Callable[[str], None] | None = None
+    _dial_started_phone: str | None = None
+
+    def _note_dial_started(self, phone: str) -> None:
+        """Record that the dial command was issued, even if a later step fails."""
+        self._dial_started_phone = phone
+        cb = getattr(self, "on_dial_started", None)
+        if cb is not None:
+            cb(phone)
+
+    def dial_started(self, phone: str) -> bool:
+        """True when the dial command for this number was already issued."""
+        ph = getattr(self, "_dial_started_phone", None)
+        return bool(ph) and phone_digits(ph) == phone_digits(phone)
 
     def snapshot(self) -> CallSnapshot:
         raise NotImplementedError
@@ -575,10 +658,18 @@ class WhatsAppDesktopTransport(Transport):
         self.backend.open_uri(f"whatsapp://send?phone={wa_phone}")
         # No fixed wait: click_voice_call polls until the chat's call button
         # appears, so the next step starts as soon as the UI is ready.
-        if not self.backend.click_voice_call(timeout=10.0):
+        try:
+            clicked = self.backend.click_voice_call(timeout=10.0)
+        except Exception:
+            # The tap may have landed before the UI layer raised. Assume the
+            # dial started, so the number is never called twice today.
+            self._note_dial_started(phone)
+            raise
+        if not clicked:
             raise RuntimeError(
                 f"could not find WhatsApp Voice Call button for {mask_phone(phone)}"
             )
+        self._note_dial_started(phone)
         self._dialed = phone
         self._last_snap = None
 
@@ -1140,7 +1231,9 @@ def _maybe_update_excel(opts: Options, transport: Transport, person: Person,
                         transcript: str | None = None,
                         result_data: dict | None = None,
                         attempts_today: int | None = None,
-                        attempt_window: str | None = None) -> None:
+                        attempt_window: str | None = None,
+                        call_placed: str | None = None,
+                        call_placed_at: str | None = None) -> None:
     if not (opts.excel_path and opts.live):
         return
     resp = _excel_response_for_outcome(outcome, transport)
@@ -1164,6 +1257,8 @@ def _maybe_update_excel(opts: Options, transport: Transport, person: Person,
             attempt_window=win_label,
             attempts_today=attempts_today,
             failure_reason=rd.get("failure_reason"),
+            call_placed=call_placed,
+            call_placed_at=call_placed_at,
         ):
             logger.log("excel", person, f"updated sheet: response={resp} outcome={call_outcome}")
     except PermissionError:
@@ -1252,8 +1347,7 @@ def print_final_summary(people: list[Person], store: StateStore, logger: CallLog
     never_attempted = 0
     for p in people:
         st = store.status(p)
-        atts = store.attempts_today(p)
-        if atts > 0 or st != STATUS_PENDING:
+        if store.placed_today(p):
             called += 1
         else:
             never_attempted += 1
@@ -1277,7 +1371,7 @@ def print_final_summary(people: list[Person], store: StateStore, logger: CallLog
         f"  Answered        : {answered}\n"
         f"  Not answered    : {not_answered}\n"
         f"  Failed          : {failed}\n"
-        f"  Never attempted : {never_attempted}\n"
+        f"  Not placed      : {never_attempted}\n"
         f"  Total run time  : {elapsed_s:.1f}s"
     )
     return {
@@ -1294,6 +1388,17 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                  opts: Options, logger: CallLogger, sleep=time.sleep,
                  monotonic=time.monotonic, now=None, rng=None) -> int:
     """Dial each eligible person, hand off on confirmed answer. Fail closed."""
+    # One number is one person: drop duplicates in any format before dialling,
+    # so the same CRE can never get two calls through two spellings.
+    unique: list[Person] = []
+    seen_phones: set[str] = set()
+    for p in people:
+        key = phone_digits(p.phone)
+        if key in seen_phones:
+            continue
+        seen_phones.add(key)
+        unique.append(p)
+    people = unique
     campaign_start = monotonic()
     cleanup_old_runs(opts.runs_dir, max_age_days=14)
     schedule = load_schedule(opts.schedule_path)
@@ -1341,9 +1446,11 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                     return EXIT_OK
             if store.status(person) == STATUS_COMPLETED:
                 continue  # completed while we were working
+            if store.placed_today(person):
+                continue  # hard guard: a placed call is never dialled twice today
             logger.log("dial", person,
-                       f"round {round_no}, attempt {store.attempts_today(person) + 1} "
-                       f"of {opts.max_attempts}; modules: {person.modules_text}")
+                       f"placing call (dial {store.calls_placed_today(person) + 1}); "
+                       f"modules: {person.modules_text}")
             rounds_by_phone[person.phone] = rounds_by_phone.get(person.phone, 0) + 1
 
             call_id = make_call_id(person.phone)
@@ -1401,10 +1508,18 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                         except OSError:
                             pass
                         proc = _launch_pickup_hook(str(signal_file))
+                    # Save 'placed' the very moment the dial starts, not when
+                    # the call ends: a crash or a laptop sleep must not re-dial.
+                    transport.on_dial_started = (
+                        lambda _ph, _p=person, _w=active_win:
+                        None if store.placed_today(_p) else store.mark_placed(_p, _w)
+                    )
                     _t_dial = monotonic()
                     transport.dial(person.phone)
                     stage_times["dial"] += monotonic() - _t_dial
                     dialed_this_person = True
+                    if not store.placed_today(person):
+                        store.mark_placed(person, active_win)
                     _t_ring = monotonic()
                     result = wait_for_answer(
                         transport, person, opts, logger.log, sleep, monotonic=monotonic
@@ -1412,22 +1527,38 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                     stage_times["ring"] += monotonic() - _t_ring
                 except CampaignAbort as exc:
                     aborted = True
+                    dialed_this_person = dialed_this_person or store.placed_today(person)
                     try:
                         signal_file.write_text("abort", encoding="utf-8")
                     except OSError:
                         pass
-                    store.record_attempt(person, STATUS_FAILED)
+                    store.record_attempt(person, STATUS_FAILED,
+                                         placed=dialed_this_person)
                     logger.log("abort", person, str(exc))
                     return EXIT_ABORTED
                 except Exception as exc:  # noqa: BLE001 - dial layer failure
+                    # The dial may have started and then failed (e.g. an ADB
+                    # error after the call command). That is still placed.
+                    dialed_this_person = (
+                        store.placed_today(person)
+                        or dialed_this_person
+                        or transport.dial_started(person.phone)
+                    )
                     try:
                         signal_file.write_text("abort", encoding="utf-8")
                     except OSError:
                         pass
                     logger.log("error", person, f"dial failed: {exc}")
-                    _maybe_update_excel(opts, transport, person, STATUS_FAILED, logger)
-                    store.record_attempt(person, STATUS_FAILED)
+                    _maybe_update_excel(opts, transport, person, STATUS_FAILED, logger,
+                                        call_placed="No" if not dialed_this_person else "Yes")
+                    store.record_attempt(person, STATUS_FAILED,
+                                         placed=dialed_this_person)
                     continue
+                finally:
+                    try:
+                        transport.on_dial_started = None
+                    except Exception:
+                        pass
 
                 if result == RESULT_ANSWERED:
                     logger.log("answered", person, "pickup confirmed; starting handoff")
@@ -1522,13 +1653,16 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                             sleep(0.1)
 
                     win_title = active_win.capitalize() if active_win else None
-                    store.record_attempt(person, outcome, window=active_win)
+                    store.record_attempt(person, outcome, window=active_win,
+                                         placed=True)
                     _maybe_update_excel(
                         opts, transport, person, outcome, logger,
                         transcript=transcript_text,
                         result_data=result_data,
                         attempts_today=store.attempts_today(person),
                         attempt_window=win_title,
+                        call_placed="Yes",
+                        call_placed_at=store.last_placed_at(person),
                     )
                     if outcome == STATUS_TECHNICAL_FAILURE:
                         reason = (result_data or {}).get("failure_reason", "INPUT_DEVICE_FAILED")
@@ -1550,11 +1684,14 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                     except OSError:
                         pass
                     win_title = active_win.capitalize() if active_win else None
-                    store.record_attempt(person, result, window=active_win)
+                    store.record_attempt(person, result, window=active_win,
+                                         placed=True)
                     _maybe_update_excel(
                         opts, transport, person, result, logger,
                         attempts_today=store.attempts_today(person),
                         attempt_window=win_title,
+                        call_placed="Yes",
+                        call_placed_at=store.last_placed_at(person),
                     )
             finally:
                 _terminate_process(proc)
@@ -1583,36 +1720,38 @@ def run_campaign(people: list[Person], transport: Transport, store: StateStore,
                     sleep(opts.between_calls)
                 stage_times["between_calls"] += monotonic() - _t_gap
         # --- End-of-round verification -----------------------------------
-        # Read every result back and count final outcomes. Anything not final
-        # goes into another round; nothing is silently dropped.
+        # ONE question: was the call placed (dialled)? The outcome is ignored
+        # here, so a no-answer / rejected / dropped call is never retried.
         total = len(people)
-        done = sum(1 for p in people if _is_final(store.status(p)))
-        left = total - done
-        logger.log("verify", detail=f"{done} of {total} done, {left} left")
-        print(f"[verify] {done} of {total} done, {left} left")
+        placed_count = sum(1 for p in people if store.placed_today(p))
+        left = total - placed_count
+        logger.log("verify", detail=f"{placed_count} of {total} calls placed, "
+                                    f"{left} not placed")
+        print(f"[verify] {placed_count} of {total} calls placed, {left} not placed")
         if left == 0:
-            logger.log("done", detail=f"all {total} numbers final")
-            print(f"All {total} numbers final.")
+            logger.log("done", detail=f"all {total} numbers dialled today "
+                                       "(one call per number)")
+            print(f"All {total} numbers dialled today. One call per number.")
             break
 
-        cap = _round_cap(opts.max_attempts)
+        # Only a dial that never started may be retried, and only once.
         next_round = []
         for p in people:
-            if _is_final(store.status(p)):
+            if store.placed_today(p):
                 continue
-            if rounds_by_phone.get(p.phone, 0) >= cap:
+            if not store.can_dial_today(p) or rounds_by_phone.get(p.phone, 0) >= 2:
                 if p not in capped:
                     capped.append(p)
                     logger.log("cap", p,
-                               f"hit safety cap of {cap} rounds; left as "
-                               f"{store.status(p)}")
+                               "dial never started twice; not retried again "
+                               f"(left as {store.status(p)})")
                 continue
             next_round.append(p)
         remaining = next_round
         if not remaining:
             break
         logger.log("verify", detail=f"round {round_no + 1}: retrying "
-                                    f"{len(remaining)} non-final number(s)")
+                                    f"{len(remaining)} unplaced number(s)")
 
     if capped:
         logger.log("cap", detail=f"{len(capped)} number(s) hit the per-number "
