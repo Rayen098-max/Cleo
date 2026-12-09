@@ -9,5 +9,5 @@ if errorlevel 1 (
 )
 start "" "whatsapp://"
 timeout /t 2 /nobreak >nul
-python dialer.py run --excel "c:\Users\Rayen Pereira\Downloads\Store_Training_Tracker.xlsx" --live --allow-all --transport whatsapp --answer-timeout 40 --max-attempts 0 --between-calls 10 --max-call-seconds 300 --runs-dir runs --on-pickup "python interactive_bridge.py --audio-mode whatsapp"
+python dialer.py run --excel "c:\Users\Rayen Pereira\Downloads\Assessment_Tracker_v2.xlsx" --live --allow-all --transport whatsapp --answer-timeout 40 --max-attempts 0 --between-calls 10 --max-call-seconds 300 --runs-dir runs --on-pickup "python interactive_bridge.py --audio-mode whatsapp"
 pause
